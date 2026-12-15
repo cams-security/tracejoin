@@ -24,7 +24,9 @@ HOW IT WORKS
                   offset. Fit a line through the offsets over time, ignoring
                   pairs that disagree: in a long run the two clocks drift
                   apart by seconds, so the offset isn't one number. (Runs of
-                  a minute or two just take the median.)
+                  a minute or two just take the median.) If your Mac slept
+                  during the run, the offset jumps by the time it was asleep,
+                  so the run is split there and each part gets its own line.
     3. ATTRIBUTE  A Falco event belongs to the Inspect command whose process
                   is the event's own process, its parent, or a grandparent.
                   Falco records 6 levels, but every process a command starts
@@ -62,7 +64,7 @@ import shlex
 import statistics
 import subprocess
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from inspect_ai.event import SandboxEvent, SpanBeginEvent, SpanEndEvent, ToolEvent
@@ -94,6 +96,15 @@ MAX_DISAGREEMENT = 1.0  # seconds
 # spread over at least this long. Shorter runs use one fixed offset.
 MIN_DRIFT_PAIRS = 10
 MIN_DRIFT_SPAN = 120  # seconds
+
+# The offset moving by more than this between one command and the next, and
+# staying there for the commands after it, means the VM was paused (the Mac
+# slept). Drift alone moves it by about 0.4 seconds a minute.
+MIN_JUMP = 10  # seconds
+JUMP_WINDOW = 15  # how many commands on each side to compare
+
+# Earlier than any event, for a clock with nothing to calibrate it.
+EARLIEST = datetime.min.replace(tzinfo=UTC)
 
 # Falco cuts proc.args off at about 4096 bytes, so compare only this much.
 ARGS_COMPARED = 4000
@@ -308,23 +319,43 @@ def match(commands: list[Command], process_starts: list[dict]) -> list[tuple[Com
 
 
 @dataclass
-class Clock:
+class ClockPart:
     """Falco's clock against Inspect's, as a line.
 
-    offset = start + drift * (Falco time - origin), in seconds. Over a minute
+    offset = start + drift * (Falco time - first), in seconds. Over a minute
     or two the drift is too small to matter, but in a long run the two clocks
     can slide seconds apart (BashArena's 13-minute runs drifted 2-4 s), so
     one fixed offset would be wrong at both ends.
     """
 
-    origin: datetime  # Falco's time for the first matched command
-    start: float  # the offset at `origin`
+    first: datetime  # Falco's time for the first matched command it covers
+    last: datetime  # and for the last
+    start: float  # the offset at `first`
     drift: float  # how much the offset changes per second of Falco time
+
+
+@dataclass
+class Clock:
+    """The whole run's clock: one part, plus one more for each time it jumped.
+
+    The VM is paused while the Mac sleeps, so its clock falls behind by that
+    long and stays behind. No single line fits both sides of a jump.
+    """
+
+    parts: list[ClockPart]
 
     def shift(self, when: datetime) -> datetime:
         """Move a Falco timestamp onto Inspect's clock."""
-        seconds = self.start + self.drift * (when - self.origin).total_seconds()
+        # The last part that had begun by then (or the first part, for events
+        # from before the first matched command).
+        part = next((p for p in reversed(self.parts) if p.first <= when), self.parts[0])
+        seconds = part.start + part.drift * (when - part.first).total_seconds()
         return when + timedelta(seconds=seconds)
+
+    def unsure(self, when: datetime) -> bool:
+        """Is this between two parts? The jump is somewhere in there, so the
+        event could be on either side of it."""
+        return any(a.last < when < b.first for a, b in zip(self.parts, self.parts[1:]))
 
 
 def fit_line(points: list[tuple[float, float]], drift: bool) -> tuple[float, float]:
@@ -347,12 +378,91 @@ def fit_line(points: list[tuple[float, float]], drift: bool) -> tuple[float, flo
     return statistics.median(y - slope * x for x, y in points), slope
 
 
+def raw_offset(pair: tuple[Command, dict]) -> float:
+    command, event = pair
+    return (command.start - event["when"]).total_seconds()
+
+
+def split_at_jumps(
+    pairs: list[tuple[Command, dict]],
+) -> list[list[tuple[Command, dict]]]:
+    """Split the matched commands wherever the clock jumped.
+
+    One wrongly matched command also looks like a jump, so this compares the
+    middle of the offsets on each side: a real jump moves all of them.
+    """
+    offsets = [raw_offset(pair) for pair in pairs]
+    parts, begin = [], 0
+    for i in range(1, len(pairs)):
+        before = statistics.median(offsets[max(begin, i - JUMP_WINDOW) : i])
+        after = statistics.median(offsets[i : i + JUMP_WINDOW])
+        # Near a jump, the window ahead is already on the far side while this
+        # command isn't. Split only at a command that is on the far side too.
+        if abs(after - before) > MIN_JUMP and abs(offsets[i] - after) < abs(offsets[i] - before):
+            parts.append(pairs[begin:i])
+            begin = i
+    return drop_false_parts([*parts, pairs[begin:]])
+
+
+def drop_false_parts(
+    parts: list[list[tuple[Command, dict]]],
+) -> list[list[tuple[Command, dict]]]:
+    """Leave out parts that can't be real, and rejoin what they separated.
+
+    A whole group of commands can be matched wrongly at once (the same
+    checks run after every step, and Falco misses one round), which looks
+    like a jump away and a jump back. Two things give a real pause away. It
+    only ever puts the VM's clock further behind, so the offset jumps up and
+    never down. And Inspect's clock kept going, so a pause of 5 minutes needs
+    two commands at least 5 minutes apart. Of the parts that fit those rules
+    together, keep the set with the most commands.
+    """
+    starts = [statistics.median(map(raw_offset, part[:JUMP_WINDOW])) for part in parts]
+    ends = [statistics.median(map(raw_offset, part[-JUMP_WINDOW:])) for part in parts]
+
+    def can_follow(k: int, i: int) -> bool:
+        jump = starts[i] - ends[k]
+        apart = (parts[i][0][0].start - parts[k][-1][0].start).total_seconds()
+        return -MIN_JUMP < jump < max(MIN_JUMP, apart + 2 * MAX_DISAGREEMENT)
+
+    best: list[tuple[int, list[int]]] = []  # the best set ending at each part
+    for i, part in enumerate(parts):
+        fits = [best[k] for k in range(i) if can_follow(k, i)]
+        count, chain = max(fits, key=lambda item: item[0], default=(0, []))
+        best.append((count + len(part), [*chain, i]))
+    _, chain = max(best, key=lambda item: item[0])
+
+    kept = [parts[chain[0]]]
+    for before, i in zip(chain, chain[1:]):
+        if starts[i] - ends[before] > MIN_JUMP:
+            kept.append(parts[i])
+        else:
+            kept[-1] = kept[-1] + parts[i]
+    return kept
+
+
 def calibrate(
     pairs: list[tuple[Command, dict]],
 ) -> tuple[Clock | None, list[tuple[Command, dict]], float | None]:
     """Measure Falco's clock against Inspect's. Returns (clock, pairs used, spread in ms)."""
     if not pairs:
         return None, [], None
+    parts, used, spreads = [], [], []
+    for piece in split_at_jumps(pairs):
+        part, kept, spread_ms = calibrate_part(piece)
+        if part:
+            parts.append(part)
+            used += kept
+            spreads.append(spread_ms)
+    if not parts:
+        return None, [], None
+    return Clock(sorted(parts, key=lambda p: p.first)), used, max(spreads)
+
+
+def calibrate_part(
+    pairs: list[tuple[Command, dict]],
+) -> tuple[ClockPart | None, list[tuple[Command, dict]], float | None]:
+    """Fit one line to commands with no jump between them."""
     origin = min(event["when"] for _, event in pairs)
     points = [
         ((event["when"] - origin).total_seconds(), (command.start - event["when"]).total_seconds())
@@ -374,7 +484,11 @@ def calibrate(
     start, slope = fit_line([point for _, point in kept], drift)
     residuals = [y - (start + slope * x) for _, (x, y) in kept]
     spread_ms = (max(residuals) - min(residuals)) * 1000
-    return Clock(origin, start, slope), [pair for pair, _ in kept], spread_ms
+    # Start the part at its first good pair, and move the line's start there.
+    times = [event["when"] for (_, event), _ in kept]
+    first, last = min(times), max(times)
+    start += slope * (first - origin).total_seconds()
+    return ClockPart(first, last, start, slope), [pair for pair, _ in kept], spread_ms
 
 
 def exec_groups(
@@ -451,6 +565,8 @@ def attribute(
     #    The offset is only known to within `margin`, so the event has to be
     #    at least that far inside a window to count. Take the narrowest such
     #    window, e.g. a file write rather than all of setup.
+    if clock.unsure(event["when"]):
+        return None, "clock jumped"
     when = clock.shift(event["when"])
     inside = [w for w in windows if w.start + margin <= when <= w.end - margin]
     if inside:
@@ -470,7 +586,8 @@ def join_sample(sample: EvalSample, falco: list[dict]) -> dict | None:
     commands, tools = inspect_commands(sample)
     clock, pairs, spread_ms = calibrate(match(commands, process_starts))
     calibrated = clock is not None
-    clock = clock or Clock(datetime.min, 0.0, 0.0)
+    # With nothing matched, leave Falco's times as they are.
+    clock = clock or Clock([ClockPart(EARLIEST, EARLIEST, 0.0, 0.0)])
     margin = timedelta(seconds=max((spread_ms or 0) / 1000, MIN_TIME_MARGIN))
     owners, siblings = exec_groups(pairs, process_starts)
     windows = commands + setup_windows(sample)
@@ -525,13 +642,20 @@ def join_sample(sample: EvalSample, falco: list[dict]) -> dict | None:
     for item in timeline:
         item["time"] = item.pop("when").isoformat()
 
+    longest = max(clock.parts, key=lambda p: p.last - p.first)
     return {
         "id": sample.id,
         "epoch": sample.epoch,
         "container": container,
-        "offset_s": clock.start if calibrated else None,
-        # How much the offset changed per minute of the run.
-        "drift_ms_per_min": clock.drift * 60_000 if calibrated else None,
+        # At the start of the run.
+        "offset_s": clock.parts[0].start if calibrated else None,
+        # How much the offset changed per minute (over the longest part).
+        "drift_ms_per_min": longest.drift * 60_000 if calibrated else None,
+        # Times the VM was paused during the run, and for about how long.
+        "clock_jumps_s": [
+            b.start - (a.start + a.drift * (a.last - a.first).total_seconds())
+            for a, b in zip(clock.parts, clock.parts[1:])
+        ],
         "pairs": len(pairs),
         "spread_ms": spread_ms,
         "timeline": timeline,
@@ -558,6 +682,10 @@ def print_sample(result: dict) -> None:
         )
         if result["drift_ms_per_min"]:
             print(f"Clock drift: {result['drift_ms_per_min']:+.1f} ms per minute of the run")
+        if result["clock_jumps_s"]:
+            jumps = ", ".join(f"{jump:+.0f} s" for jump in result["clock_jumps_s"])
+            print(f"The clock jumped during the run ({jumps}): the VM was paused, as when a")
+            print("Mac sleeps. Events next to a jump may be unattributed.")
 
     print("\n-- Timeline (Inspect's clock; Falco events shifted onto it) --")
     for item in result["timeline"]:
