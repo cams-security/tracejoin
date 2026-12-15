@@ -15,6 +15,14 @@
 json_output: true
 json_include_output_property: true
 
+# Every rule that matches an event fires, not just the first one. Falco's
+# default ("first") stops at the first match, and its stock rules load before
+# ours. So a stock rule matching a process start would hide TraceJoin's
+# Process Started event (which the join needs), and Process Started itself
+# would hide the rules that also look at process starts (Firewall Change, New
+# Executable Run). Falco notes this costs some speed.
+rule_matching: all
+
 file_output:
   enabled: true
   keep_alive: false
