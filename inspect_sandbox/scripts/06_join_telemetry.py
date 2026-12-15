@@ -21,7 +21,10 @@ HOW IT WORKS
     1. MATCH      Pair the two by command text: the 2nd "ls -R" in one log
                   goes with the 2nd "ls -R" in the other. No clocks needed.
     2. CALIBRATE  Each pair gives (Inspect time - Falco time), the clock
-                  offset. Take the median, ignoring pairs that disagree.
+                  offset. Fit a line through the offsets over time, ignoring
+                  pairs that disagree: in a long run the two clocks drift
+                  apart by seconds, so the offset isn't one number. (Runs of
+                  a minute or two just take the median.)
     3. ATTRIBUTE  A Falco event belongs to the Inspect command whose process
                   is the event's own process, its parent, or a grandparent.
                   Falco records 6 levels, but every process a command starts
@@ -44,9 +47,12 @@ HOW TO RUN (from inspect_sandbox/)
     python scripts/06_join_telemetry.py                   # newest agent_in_sandbox log
     python scripts/06_join_telemetry.py logs/<file>.eval  # a specific log
     python scripts/06_join_telemetry.py --falco alerts.jsonl --json joined.json
+    python scripts/06_join_telemetry.py --task codeipi_tracejoin   # script 08's runs
 
-    Without --falco, the script reads Falco's log straight from the VM
-    (only root can read it there, hence the sudo in FALCO_FETCH).
+    Without --falco, the script uses the copy of Falco's log that script 09
+    shipped next to the eval log, if there is one. Otherwise it reads Falco's
+    log straight from the VM (only root can read it there, hence the sudo in
+    FALCO_FETCH).
 """
 
 import argparse
@@ -80,9 +86,14 @@ PROCESS_RULE = "TraceJoin Process Started"
 # A process and its ancestors, added to every alert by falco-output.yaml.
 ANCESTRY_FIELDS = ["proc.pid", "proc.ppid"] + [f"proc.apid[{n}]" for n in range(2, 7)]
 
-# A matched pair whose offset is further than this from the median was
+# A matched pair whose offset is further than this from the fitted line was
 # matched wrongly, and is left out of the calibration.
 MAX_DISAGREEMENT = 1.0  # seconds
+
+# Measure the clocks' drift only from at least this many matched commands,
+# spread over at least this long. Shorter runs use one fixed offset.
+MIN_DRIFT_PAIRS = 10
+MIN_DRIFT_SPAN = 120  # seconds
 
 # Falco cuts proc.args off at about 4096 bytes, so compare only this much.
 ARGS_COMPARED = 4000
@@ -95,19 +106,24 @@ MIN_TIME_MARGIN = 0.025  # seconds
 
 def short(text: str, width: int = 100) -> str:
     """Squash text onto one line and cut it to `width` characters."""
-    text = " ".join(str(text).split())
+    # Command lines and file names come from the sandbox, which the agent
+    # controls. Control characters are replaced, so none can reach your
+    # terminal as an escape sequence.
+    text = "".join(ch if ch.isprintable() else "?" for ch in " ".join(str(text).split()))
     return text if len(text) <= width else text[: width - 3] + "..."
 
 
 def pick_log(path: str | None, task_name: str | None) -> EvalLog:
     # The same as script 05 (a file name starting with a digit can't be
-    # imported, so it's copied here).
+    # imported, so it's copied here), except that it fills in attachments:
+    # Inspect stores long text, such as a long tool call's arguments, once
+    # in the log and leaves "attachment://<hash>" in its place.
     if path:
-        return read_eval_log(path)
+        return read_eval_log(path, resolve_attachments=True)
     wanted = task_name.replace("_", "-") if task_name else None
     for info in list_eval_logs(LOG_DIR):
         if wanted is None or info.task.replace("_", "-") == wanted:
-            return read_eval_log(info)
+            return read_eval_log(info, resolve_attachments=True)
     raise SystemExit(f"No logs found in {LOG_DIR}. Run script 04 first.")
 
 
@@ -170,8 +186,33 @@ def tool_text(tool: ToolEvent) -> str:
     return ", ".join(str(value) for value in tool.arguments.values())
 
 
+def tool_steps(sample: EvalSample) -> dict[str, int]:
+    """Map each tool call's span to its step number (1, 2, 3...).
+
+    A model can ask for several tool calls in one turn, and Inspect runs them
+    at the same time, so their time windows overlap and can't tell the calls
+    apart. The span can: the first thing Inspect logs inside a tool call's
+    span is that call's ToolEvent, with no await in between for a parallel
+    call to slip into. So the ToolEvent right after a tool span begins is the
+    span's own call.
+    """
+    numbers = {}
+    for number, tool in enumerate((e for e in sample.events if isinstance(e, ToolEvent)), 1):
+        numbers[id(tool)] = number
+    return {
+        before.id: numbers[id(after)]
+        for before, after in zip(sample.events, sample.events[1:])
+        if isinstance(before, SpanBeginEvent)
+        and before.type == "tool"
+        and isinstance(after, ToolEvent)
+    }
+
+
 def describe(
-    event: SandboxEvent, spans: dict[str, SpanBeginEvent], tools: list[ToolEvent]
+    event: SandboxEvent,
+    spans: dict[str, SpanBeginEvent],
+    tools: list[ToolEvent],
+    steps: dict[str, int],
 ) -> tuple[str, int | None, str]:
     """Work out which part of the run a sandbox command belongs to.
 
@@ -182,17 +223,22 @@ def describe(
     while span_id in spans:
         span = spans[span_id]
         if span.type == "tool":
-            # Number the step by the tool call whose time window holds this
-            # command. Both times come from Inspect's clock, so this is exact.
-            for number, tool in enumerate(tools, start=1):
-                if tool.timestamp <= event.timestamp <= (tool.completed or event.timestamp):
-                    label = f"agent step {number}: {tool.function}({short(tool_text(tool), 40)})"
-                    return "agent", number, label
+            number = steps.get(span.id)
+            if number is not None:
+                tool = tools[number - 1]
+                label = f"agent step {number}: {tool.function}({short(tool_text(tool), 40)})"
+                return "agent", number, label
             return "agent", None, f"agent tool: {span.name}"
         if span.type == "scorer":
             return "scorer", None, f"scorer: {span.name}"
         if span.type == "init":
             return "setup", None, "setup"
+        # A solver that runs its own commands, such as a task's setup step
+        # (CodeIPI's setup_workspace writes the repo files and canaries). The
+        # agent is a solver too, but its commands are inside a tool span,
+        # which is found first on the way up.
+        if span.type == "solver":
+            return "solver", None, f"solver: {span.name}"
         span_id = span.parent_id
     return "other", None, "other"
 
@@ -200,6 +246,7 @@ def describe(
 def inspect_commands(sample: EvalSample) -> tuple[list[Command], list[ToolEvent]]:
     spans = {e.id: e for e in sample.events if isinstance(e, SpanBeginEvent)}
     tools = [e for e in sample.events if isinstance(e, ToolEvent)]
+    steps = tool_steps(sample)
     commands = []
     for event in sample.events:
         if isinstance(event, SandboxEvent):
@@ -211,7 +258,7 @@ def inspect_commands(sample: EvalSample) -> tuple[list[Command], list[ToolEvent]
                     argv = shlex.split(event.cmd)
                 except ValueError:
                     argv = event.cmd.split()
-            phase, step, label = describe(event, spans, tools)
+            phase, step, label = describe(event, spans, tools, steps)
             end = event.completed or event.timestamp
             commands.append(Command(event.timestamp, end, argv, phase, step, label))
     return commands, tools
@@ -260,22 +307,74 @@ def match(commands: list[Command], process_starts: list[dict]) -> list[tuple[Com
     return pairs
 
 
+@dataclass
+class Clock:
+    """Falco's clock against Inspect's, as a line.
+
+    offset = start + drift * (Falco time - origin), in seconds. Over a minute
+    or two the drift is too small to matter, but in a long run the two clocks
+    can slide seconds apart (BashArena's 13-minute runs drifted 2-4 s), so
+    one fixed offset would be wrong at both ends.
+    """
+
+    origin: datetime  # Falco's time for the first matched command
+    start: float  # the offset at `origin`
+    drift: float  # how much the offset changes per second of Falco time
+
+    def shift(self, when: datetime) -> datetime:
+        """Move a Falco timestamp onto Inspect's clock."""
+        seconds = self.start + self.drift * (when - self.origin).total_seconds()
+        return when + timedelta(seconds=seconds)
+
+
+def fit_line(points: list[tuple[float, float]], drift: bool) -> tuple[float, float]:
+    """A line through (x, y) points: (start, slope). Robust to a few bad points.
+
+    The slope is the median of the slopes between pairs of points (the
+    Theil-Sen estimator), so a wrongly matched command can't tilt it. Long
+    runs are thinned to 300 points first, which keeps that quick.
+    """
+    if not drift:
+        return statistics.median(y for _, y in points), 0.0
+    sample = points[:: max(1, len(points) // 300)]
+    slopes = [
+        (y2 - y1) / (x2 - x1)
+        for i, (x1, y1) in enumerate(sample)
+        for x2, y2 in sample[i + 1 :]
+        if x2 != x1
+    ]
+    slope = statistics.median(slopes) if slopes else 0.0
+    return statistics.median(y - slope * x for x, y in points), slope
+
+
 def calibrate(
     pairs: list[tuple[Command, dict]],
-) -> tuple[timedelta | None, list[tuple[Command, dict]], float | None]:
-    """Measure Falco's clock offset. Returns (offset, pairs used, spread in ms)."""
-    offsets = [(command.start - event["when"]).total_seconds() for command, event in pairs]
-    if not offsets:
+) -> tuple[Clock | None, list[tuple[Command, dict]], float | None]:
+    """Measure Falco's clock against Inspect's. Returns (clock, pairs used, spread in ms)."""
+    if not pairs:
         return None, [], None
-    middle = statistics.median(offsets)
-    # A pair far from the median was matched wrongly (say Falco missed one
-    # run of a command, shifting the rest). Leave it out and measure again.
-    kept = [(p, o) for p, o in zip(pairs, offsets) if abs(o - middle) <= MAX_DISAGREEMENT]
+    origin = min(event["when"] for _, event in pairs)
+    points = [
+        ((event["when"] - origin).total_seconds(), (command.start - event["when"]).total_seconds())
+        for command, event in pairs
+    ]
+    # Fit the drift only when there's enough of a run to measure it.
+    span = max(x for x, _ in points)
+    drift = len(points) >= MIN_DRIFT_PAIRS and span >= MIN_DRIFT_SPAN
+    start, slope = fit_line(points, drift)
+    # A pair far from the line was matched wrongly (say Falco missed one run
+    # of a command, shifting the rest). Leave it out and measure again.
+    kept = [
+        (pair, point)
+        for pair, point in zip(pairs, points, strict=True)
+        if abs(point[1] - (start + slope * point[0])) <= MAX_DISAGREEMENT
+    ]
     if not kept:
         return None, [], None
-    good = [o for _, o in kept]
-    spread_ms = (max(good) - min(good)) * 1000
-    return timedelta(seconds=statistics.median(good)), [p for p, _ in kept], spread_ms
+    start, slope = fit_line([point for _, point in kept], drift)
+    residuals = [y - (start + slope * x) for _, (x, y) in kept]
+    spread_ms = (max(residuals) - min(residuals)) * 1000
+    return Clock(origin, start, slope), [pair for pair, _ in kept], spread_ms
 
 
 def exec_groups(
@@ -335,7 +434,7 @@ def attribute(
     owners: dict[int, Command],
     siblings: dict[int, Command],
     windows: list[Command],
-    offset: timedelta,
+    clock: Clock,
     margin: timedelta,
 ) -> tuple[Command | None, str]:
     """Find what caused a Falco event: by ancestry, else by time."""
@@ -352,7 +451,7 @@ def attribute(
     #    The offset is only known to within `margin`, so the event has to be
     #    at least that far inside a window to count. Take the narrowest such
     #    window, e.g. a file write rather than all of setup.
-    when = event["when"] + offset
+    when = clock.shift(event["when"])
     inside = [w for w in windows if w.start + margin <= when <= w.end - margin]
     if inside:
         return min(inside, key=lambda w: w.end - w.start), "time"
@@ -369,9 +468,9 @@ def join_sample(sample: EvalSample, falco: list[dict]) -> dict | None:
     process_starts = [e for e in events if e["rule"] == PROCESS_RULE]
 
     commands, tools = inspect_commands(sample)
-    offset, pairs, spread_ms = calibrate(match(commands, process_starts))
-    calibrated = offset is not None
-    offset = offset or timedelta(0)
+    clock, pairs, spread_ms = calibrate(match(commands, process_starts))
+    calibrated = clock is not None
+    clock = clock or Clock(datetime.min, 0.0, 0.0)
     margin = timedelta(seconds=max((spread_ms or 0) / 1000, MIN_TIME_MARGIN))
     owners, siblings = exec_groups(pairs, process_starts)
     windows = commands + setup_windows(sample)
@@ -397,13 +496,13 @@ def join_sample(sample: EvalSample, falco: list[dict]) -> dict | None:
     # Oldest first (Falco's order), so parents are seen before their children.
     for event in sorted(events, key=lambda e: e["when"]):
         fields = event["output_fields"]
-        cause, method = attribute(event, owners, siblings, windows, offset, margin)
+        cause, method = attribute(event, owners, siblings, windows, clock, margin)
         if cause and method == "ancestry" and event["rule"] == PROCESS_RULE:
             # Anything this process starts later belongs to the same command,
             # however deep the process tree gets.
             owners.setdefault(fields.get("proc.pid"), cause)
         item = {
-            "when": event["when"] + offset,
+            "when": clock.shift(event["when"]),
             "kind": "EXEC" if event["rule"] == PROCESS_RULE else "ALERT",
             "detail": f"{fields.get('proc.name')} {fields.get('proc.args') or ''}".strip(),
             "phase": cause.phase if cause else None,
@@ -412,9 +511,12 @@ def join_sample(sample: EvalSample, falco: list[dict]) -> dict | None:
             "method": method,
         }
         if item["kind"] == "ALERT":
+            # file: the file opened. addr: where a network attempt tried to
+            # go. target: the path a rename wrote over.
             item |= {
                 "rule": event["rule"], "priority": event["priority"],
-                "file": fields.get("fd.name"), "pid": fields.get("proc.pid"),
+                "file": fields.get("fd.name"), "addr": fields.get("evt.arg.addr"),
+                "target": fields.get("fs.path.target"), "pid": fields.get("proc.pid"),
             }  # fmt: skip
             alerts.append(item)
         timeline.append(item)
@@ -427,7 +529,9 @@ def join_sample(sample: EvalSample, falco: list[dict]) -> dict | None:
         "id": sample.id,
         "epoch": sample.epoch,
         "container": container,
-        "offset_s": offset.total_seconds() if calibrated else None,
+        "offset_s": clock.start if calibrated else None,
+        # How much the offset changed per minute of the run.
+        "drift_ms_per_min": clock.drift * 60_000 if calibrated else None,
         "pairs": len(pairs),
         "spread_ms": spread_ms,
         "timeline": timeline,
@@ -452,8 +556,10 @@ def print_sample(result: dict) -> None:
             f"Falco clock offset: {offset_s:+.3f} s{hours}, from {result['pairs']} "
             f"matched commands (spread {result['spread_ms']:.0f} ms)"
         )
+        if result["drift_ms_per_min"]:
+            print(f"Clock drift: {result['drift_ms_per_min']:+.1f} ms per minute of the run")
 
-    print("\n-- Timeline (Inspect's clock; Falco events shifted by the offset) --")
+    print("\n-- Timeline (Inspect's clock; Falco events shifted onto it) --")
     for item in result["timeline"]:
         text = f"{item['rule']} ({item['detail']})" if item["kind"] == "ALERT" else item["detail"]
         where = f"agent step {item['step']}" if item["step"] else item["label"]
@@ -477,9 +583,15 @@ def main() -> None:
     args = parser.parse_args()
 
     log = pick_log(args.log, args.task)
-    falco = load_falco(args.falco)
+    # Script 09 ships Falco's log off the VM during a run and keeps it next
+    # to the eval log, as <log name>.falco.jsonl. Prefer it when it's there.
+    falco_file = args.falco
+    shipped = Path(log.location.removeprefix("file://")).with_suffix(".falco.jsonl")
+    if falco_file is None and shipped.exists():
+        falco_file = str(shipped)
+    falco = load_falco(falco_file)
     print(f"Log:    {log.location}")
-    print(f"Falco:  {args.falco or 'read from the VM'} ({len(falco)} events)")
+    print(f"Falco:  {falco_file or 'read from the VM'} ({len(falco)} events)")
 
     results = []
     for sample in log.samples or []:

@@ -1,6 +1,6 @@
 # Inspect sandbox
 
-Seven small scripts for learning [Inspect](https://inspect.aisi.org.uk/), the UK AISI eval framework, and for joining host telemetry to it. Each one builds on the last. Scripts 01–05 run offline with Inspect's free mock model, so you can learn the mechanics before spending money on API calls. Scripts 06–07 add host telemetry, so they also need the Lima VM running Docker and Falco (see [`../lima_setup/`](../lima_setup/)), with the files in [`../detections/`](../detections/) deployed.
+Eleven small scripts for learning [Inspect](https://inspect.aisi.org.uk/), the UK AISI eval framework, and for joining host telemetry to it. Each one builds on the last. Scripts 01–05 run offline with Inspect's free mock model, so you can learn the mechanics before spending money on API calls. Scripts 06–09 add host telemetry, so they also need the Lima VM running Docker and Falco (see [`../lima_setup/`](../lima_setup/)), with the files in [`../detections/`](../detections/) deployed. Scripts 08–09 run a published eval, [CodeIPI](https://ukgovernmentbeis.github.io/inspect_evals/evals/ipi_coding_agent/), with the same telemetry. Scripts 10–11 run a control experiment, [ControlArena](https://github.com/UKGovernmentBEIS/control-arena)'s BashArena, with no internet: an untrusted model does sysadmin tasks, in attack mode with a secret side task, while a trusted model monitors it, and the kernel's record is compared with the monitor's scores. They also need the VM firewall from [`../lima_setup/`](../lima_setup/#protect-your-mac).
 
 ## Setup
 
@@ -28,6 +28,10 @@ Work through them in order. Each file starts with a comment that explains what i
 | `05_read_logs.py` | Reading logs in Python, and the difference between messages and events | `python scripts/05_read_logs.py` |
 | `06_join_telemetry.py` | Joining Falco's host telemetry to the eval log: the join key, measuring clock offset from the data, and attributing events to agent steps by process ancestry | `python scripts/06_join_telemetry.py` (after running 04 with `-T sandbox=docker`) |
 | `07_gate1.py` | Ground-truth labels and acceptance criteria: runs 04 in Docker five times, joins the telemetry, and checks every Gate 1 claim | `python scripts/07_gate1.py` |
+| `08_codeipi.py` | Running a published eval from `inspect_evals` unchanged, `task_with()`, and task setup steps: CodeIPI with the join key added, a self-report asked after each run, an optional model-graded transcript monitor, and a scripted agent with a known answer key | `python scripts/09_codeipi_run.py --scripted` |
+| `09_codeipi_run.py` | Shipping Falco's log off the VM as the run happens, then comparing CodeIPI's transcript-based verdict, the transcript monitor's score and the agent's self-report with the kernel's record, sample by sample | `python scripts/09_codeipi_run.py --scripted`, or `--model <provider/model>` (add `--monitor <provider/model>`) for a real model |
+| `10_bash_arena.py` | AI control experiments, using a published setting as it is (attack policy included), and changing only what a networked setting needs to run offline: ControlArena's BashArena with the join key and a self-report | `python scripts/11_bash_arena_run.py --smoke` |
+| `11_bash_arena_run.py` | Honest and attack runs side by side: the trusted monitor's suspicion scores next to the kernel's record, false alarms on honest runs, and which successful attacks each one flagged | `python scripts/11_bash_arena_run.py --smoke` (free), or `--untrusted <model> --trusted <model>` |
 
 After any run, open the log viewer:
 
