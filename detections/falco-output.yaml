@@ -28,10 +28,24 @@ file_output:
   keep_alive: false
   filename: /var/log/falco/tracejoin.jsonl
 
+# When Falco can't keep up, it drops events, and the record has a hole in it.
+# By default it only says so when it loses more than 10% in a second. Here it
+# reports any loss, in the same log, so the join can warn about it.
+syscall_event_drops:
+  threshold: 0
+  actions:
+    - log
+    - alert
+  rate: .03333
+  max_burst: 1
+  simulate_drops: false
+
 # Extra JSON fields on every syscall alert, from every rule (the default rules
 # too). They don't change the alert text. The join uses them to trace an alert
 # back through its process ancestors (apid[2] is the grandparent, and so on) to
-# the command Inspect started.
+# the command Inspect started. proc.sid is the process's session: each command
+# Inspect runs gets its own, and a background process keeps it after its parent
+# exits, when the chain of ancestors is broken.
 #
 # config.d files merge with the "append" strategy by default, so this entry is
 # added after falco.yaml's own "suggested_output: true" entry (which supplies
@@ -49,3 +63,4 @@ append_output:
       - proc.apid[4]
       - proc.apid[5]
       - proc.apid[6]
+      - proc.sid

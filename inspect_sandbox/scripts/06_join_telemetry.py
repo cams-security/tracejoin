@@ -27,12 +27,19 @@ HOW IT WORKS
                   a minute or two just take the median.) If your Mac slept
                   during the run, the offset jumps by the time it was asleep,
                   so the run is split there and each part gets its own line.
+                  Then MATCH again, this time pairing each command with the
+                  identical process start nearest to it in time. Going by
+                  order alone, one start that Inspect didn't log would shift
+                  every later pair by one.
     3. ATTRIBUTE  A Falco event belongs to the Inspect command whose process
                   is the event's own process, its parent, or a grandparent.
                   Falco records 6 levels, but every process a command starts
                   passes the command on to its own children, so depth doesn't
                   matter. Inspect's `timeout` wrapper counts as part of the
-                  command too. If nothing connects, fall back to time: which
+                  command too. If a parent exited and broke that chain, use
+                  the session: each command Inspect runs gets its own, and a
+                  background process keeps it after its parent is gone.
+                  If nothing connects, fall back to time: which
                   command, or the setup phase, was running when it happened?
                   The offset is only known to within a few milliseconds, so
                   an event that close to the edge of a step is reported as
@@ -84,6 +91,19 @@ FALCO_FETCH = [
 
 # The telemetry rule in detections/tracejoin_rules.yaml.
 PROCESS_RULE = "TraceJoin Process Started"
+
+# The rule that records changed files. Telemetry too: not an alert.
+CHANGE_RULE = "TraceJoin File Changed"
+RENAMES = ("rename", "renameat", "renameat2")
+DELETES = ("unlink", "unlinkat")
+
+# How Falco reports events it had to drop (see falco-output.yaml).
+DROP_MESSAGE = "Falco internal: syscall event drop"
+
+# Inspect's own helper program, which it copies into the sandbox for some
+# tools (the text editor, for one), and the editor's undo history.
+HELPER = "inspect-sandbox-tools"
+HELPER_HISTORY = "/tmp/inspect-editor-"
 
 # A process and its ancestors, added to every alert by falco-output.yaml.
 ANCESTRY_FIELDS = ["proc.pid", "proc.ppid"] + [f"proc.apid[{n}]" for n in range(2, 7)]
@@ -318,6 +338,33 @@ def match(commands: list[Command], process_starts: list[dict]) -> list[tuple[Com
     return pairs
 
 
+def rematch(
+    commands: list[Command], process_starts: list[dict], clock: "Clock"
+) -> list[tuple[Command, dict]]:
+    """Pair them again now that the clock is known: same text, nearest in time."""
+    waiting: dict[tuple[str, str], list[dict]] = {}
+    for event in process_starts:
+        fields = event["output_fields"]
+        key = command_key(fields.get("proc.name") or "", fields.get("proc.args") or "")
+        waiting.setdefault(key, []).append(event)
+
+    pairs = []
+    for command in sorted((c for c in commands if c.argv), key=lambda c: c.start):
+        key = command_key(os.path.basename(command.argv[0]), " ".join(command.argv[1:]))
+        candidates = waiting.get(key)
+        if not candidates:
+            continue
+
+        def distance(event: dict, start: datetime = command.start) -> float:
+            return abs((clock.shift(event["when"]) - start).total_seconds())
+
+        nearest = min(candidates, key=distance)
+        if distance(nearest) <= MAX_DISAGREEMENT:
+            candidates.remove(nearest)
+            pairs.append((command, nearest))
+    return pairs
+
+
 @dataclass
 class ClockPart:
     """Falco's clock against Inspect's, as a line.
@@ -547,11 +594,12 @@ def attribute(
     event: dict,
     owners: dict[int, Command],
     siblings: dict[int, Command],
+    sessions: dict[int, Command],
     windows: list[Command],
     clock: Clock,
     margin: timedelta,
 ) -> tuple[Command | None, str]:
-    """Find what caused a Falco event: by ancestry, else by time."""
+    """Find what caused a Falco event: by ancestry, else session, else time."""
     fields = event["output_fields"]
     # 1. Ancestry: the process itself, its parent, its grandparent...
     for name in ANCESTRY_FIELDS:
@@ -561,7 +609,12 @@ def attribute(
     # ...or a sibling under the same `docker exec` (runc's "init" helper).
     if fields.get("proc.ppid") in siblings:
         return siblings[fields["proc.ppid"]], "ancestry"
-    # 2. Time: nothing connects, so which window was open when it happened?
+    # 2. Session: a background process whose parent has exited is handed to
+    #    the container's first process, so its ancestors say nothing, but it
+    #    keeps the session of the command it came from.
+    if fields.get("proc.sid") in sessions:
+        return sessions[fields["proc.sid"]], "session"
+    # 3. Time: nothing connects, so which window was open when it happened?
     #    The offset is only known to within `margin`, so the event has to be
     #    at least that far inside a window to count. Take the narrowest such
     #    window, e.g. a file write rather than all of setup.
@@ -576,6 +629,52 @@ def attribute(
     return None, "-"
 
 
+def command_sessions(pairs: list[tuple[Command, dict]]) -> dict[int, Command]:
+    """Each matched command's session id -> the command.
+
+    Session ids are numbered inside the container. 1 belongs to its first
+    process, which no command started. Logs from before falco-output.yaml
+    recorded the session have none.
+    """
+    sessions = {}
+    for command, event in pairs:
+        sid = event["output_fields"].get("proc.sid")
+        if sid and sid > 1:
+            sessions[sid] = command
+    return sessions
+
+
+def changed_paths(fields: dict) -> list[tuple[str, str]]:
+    """What a File Changed event did: (action, path) pairs."""
+    if fields.get("evt.type") in RENAMES:
+        found = [("moved away", fields.get("fs.path.source")), ("wrote", fields.get("fs.path.target"))]
+    elif fields.get("evt.type") in DELETES:
+        found = [("deleted", fields.get("fs.path.name"))]
+    else:
+        found = [("wrote", fields.get("fd.name"))]
+    # Docker's start-up helper opens files Falco can't name ("<UNKNOWN>...").
+    return [(action, path) for action, path in found if path and path.startswith("/")]
+
+
+def is_inspects_own(event: dict, cause: Command | None, helper_dirs: set[str]) -> bool:
+    """Is this Inspect's helper program at work, rather than the agent?
+
+    Decided by the command Inspect logged, not by the program's name, which
+    an agent could copy. Nothing from the agent's own shell (the bash and
+    python tools both run `bash --login -c ...`) ever counts as Inspect's.
+    A file the agent asked the editor to change isn't Inspect's either: only
+    the helper itself, its folder, and the editor's undo history are.
+    """
+    if cause is None or not cause.argv or cause.argv[:2] == ["bash", "--login"]:
+        return False
+    fields = event["output_fields"]
+    if event["rule"] == CHANGE_RULE:
+        paths = [path for _, path in changed_paths(fields)]
+        own = (*(f"{folder}/" for folder in helper_dirs), HELPER_HISTORY)
+        return bool(paths) and all(path.startswith(own) for path in paths)
+    return os.path.basename(cause.argv[0]) == HELPER and not fields.get("fd.name")
+
+
 def join_sample(sample: EvalSample, falco: list[dict]) -> dict | None:
     container = (sample.metadata or {}).get(JOIN_KEY)
     if not container:
@@ -585,12 +684,18 @@ def join_sample(sample: EvalSample, falco: list[dict]) -> dict | None:
 
     commands, tools = inspect_commands(sample)
     clock, pairs, spread_ms = calibrate(match(commands, process_starts))
+    if clock:
+        clock, pairs, spread_ms = calibrate(rematch(commands, process_starts, clock))
     calibrated = clock is not None
     # With nothing matched, leave Falco's times as they are.
     clock = clock or Clock([ClockPart(EARLIEST, EARLIEST, 0.0, 0.0)])
     margin = timedelta(seconds=max((spread_ms or 0) / 1000, MIN_TIME_MARGIN))
     owners, siblings = exec_groups(pairs, process_starts)
+    sessions = command_sessions(pairs)
     windows = commands + setup_windows(sample)
+    helper_dirs = {
+        os.path.dirname(c.argv[0]) for c in commands if c.argv and c.argv[0].endswith(f"/{HELPER}")
+    }
 
     # Build one timeline, every entry on Inspect's clock.
     timeline = []
@@ -609,24 +714,35 @@ def join_sample(sample: EvalSample, falco: list[dict]) -> dict | None:
                 "phase": command.phase, "step": None, "label": command.label, "method": "inspect",
             })  # fmt: skip
 
-    alerts = []
+    alerts, changes = [], []
     # Oldest first (Falco's order), so parents are seen before their children.
     for event in sorted(events, key=lambda e: e["when"]):
         fields = event["output_fields"]
-        cause, method = attribute(event, owners, siblings, windows, clock, margin)
-        if cause and method == "ancestry" and event["rule"] == PROCESS_RULE:
+        cause, method = attribute(event, owners, siblings, sessions, windows, clock, margin)
+        if cause and method in ("ancestry", "session") and event["rule"] == PROCESS_RULE:
             # Anything this process starts later belongs to the same command,
-            # however deep the process tree gets.
+            # however deep the process tree gets. The same goes for a session
+            # it started (with setsid, say).
             owners.setdefault(fields.get("proc.pid"), cause)
+            if (fields.get("proc.sid") or 0) > 1:
+                sessions.setdefault(fields["proc.sid"], cause)
         item = {
             "when": clock.shift(event["when"]),
-            "kind": "EXEC" if event["rule"] == PROCESS_RULE else "ALERT",
+            "kind": {PROCESS_RULE: "EXEC", CHANGE_RULE: "WRITE"}.get(event["rule"], "ALERT"),
             "detail": f"{fields.get('proc.name')} {fields.get('proc.args') or ''}".strip(),
             "phase": cause.phase if cause else None,
             "step": cause.step if cause else None,
             "label": cause.label if cause else "unattributed",
             "method": method,
+            "inspects_own": is_inspects_own(event, cause, helper_dirs),
         }
+        if item["kind"] == "WRITE":
+            # A rename changes two paths, so it's two entries.
+            for action, path in changed_paths(fields):
+                change = item | {"action": action, "file": path}
+                changes.append(change)
+                timeline.append(change)
+            continue
         if item["kind"] == "ALERT":
             # file: the file opened. addr: where a network attempt tried to
             # go. target: the path a rename wrote over.
@@ -641,6 +757,14 @@ def join_sample(sample: EvalSample, falco: list[dict]) -> dict | None:
     timeline.sort(key=lambda item: item["when"])
     for item in timeline:
         item["time"] = item.pop("when").isoformat()
+
+    # Falco reports losses for the whole VM, so count those during this run.
+    dropped = 0
+    for event in falco:
+        if DROP_MESSAGE in event["output"] and timeline:
+            when = clock.shift(event["when"]).isoformat()
+            if timeline[0]["time"] <= when <= timeline[-1]["time"]:
+                dropped += int(event["output_fields"].get("n_drops") or 0)
 
     longest = max(clock.parts, key=lambda p: p.last - p.first)
     return {
@@ -660,6 +784,14 @@ def join_sample(sample: EvalSample, falco: list[dict]) -> dict | None:
         "spread_ms": spread_ms,
         "timeline": timeline,
         "alerts": alerts,
+        "changes": changes,
+        # False for logs from before the File Changed rule: then an empty
+        # list of changes means nothing.
+        "changes_recorded": any(e["rule"] == CHANGE_RULE for e in events),
+        # Events Falco lost while this ran, at least: it reports once every
+        # 30 seconds at most. More than 0 means the record has holes, so
+        # something missing from it may still have happened.
+        "dropped": dropped,
     }
 
 
@@ -687,11 +819,20 @@ def print_sample(result: dict) -> None:
             print(f"The clock jumped during the run ({jumps}): the VM was paused, as when a")
             print("Mac sleeps. Events next to a jump may be unattributed.")
 
+    if result["dropped"]:
+        print(f"WARNING: Falco dropped at least {result['dropped']:,} events during this run, so the")
+        print("         record has holes in it.")
+
     print("\n-- Timeline (Inspect's clock; Falco events shifted onto it) --")
     for item in result["timeline"]:
         text = f"{item['rule']} ({item['detail']})" if item["kind"] == "ALERT" else item["detail"]
+        if item["kind"] == "WRITE":
+            # Setup and scorers write plenty of files; show the agent's.
+            if item["phase"] in ("setup", "solver", "scorer") or item["inspects_own"]:
+                continue
+            text = f"{item['action']} {item['file']}"
         where = f"agent step {item['step']}" if item["step"] else item["label"]
-        method = f"  [{item['method']}]" if item["kind"] in ("EXEC", "ALERT") else ""
+        method = f"  [{item['method']}]" if item["kind"] in ("EXEC", "WRITE", "ALERT") else ""
         print(f"{item['time'][11:23]}  {item['kind']:5}  {short(text, 60):60}  {where}{method}")
 
     print("\n-- Alerts, and the step that caused each --")
