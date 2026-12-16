@@ -16,3 +16,6 @@ wheels/
 .env
 inspect_sandbox/logs/
 inspect_sandbox/output/
+
+#stuff im working on 
+mlx_sandbox/mlx_tour.py
