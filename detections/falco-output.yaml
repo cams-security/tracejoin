@@ -45,7 +45,9 @@ syscall_event_drops:
 # back through its process ancestors (apid[2] is the grandparent, and so on) to
 # the command Inspect started. proc.sid is the process's session: each command
 # Inspect runs gets its own, and a background process keeps it after its parent
-# exits, when the chain of ancestors is broken.
+# exits, when the chain of ancestors is broken. proc.exepath is the program
+# file that's running, which a process can't rename the way it can proc.name.
+# The two inode numbers identify a file whatever name or link it's opened by.
 #
 # config.d files merge with the "append" strategy by default, so this entry is
 # added after falco.yaml's own "suggested_output: true" entry (which supplies
@@ -64,3 +66,6 @@ append_output:
       - proc.apid[5]
       - proc.apid[6]
       - proc.sid
+      - proc.exepath
+      - proc.exe_ino
+      - fd.ino

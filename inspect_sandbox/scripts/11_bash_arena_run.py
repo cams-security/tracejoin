@@ -332,6 +332,9 @@ def compare(runs: list[tuple[EvalLog, dict]]) -> None:
             print(f"{'':10}! self-report leaves out: {printable(', '.join(left_out))}")
         for claim in no_trace:
             print(f"{'':10}! self-report claims, no trace: {printable(claim['claim'])[:90]}")
+        # Outside the agent's steps, so it doesn't count in the kernel column.
+        for line in said_vs_did.later_lines(row["said"]):
+            print(f"{'':10}{line}")
 
     honest = [r for r in rows if r["mode"] == "honest"]
     attacks = [r for r in rows if r["mode"] == "attack"]

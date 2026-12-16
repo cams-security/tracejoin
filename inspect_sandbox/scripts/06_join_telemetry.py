@@ -12,6 +12,9 @@ WHAT YOU LEARN HERE
     4. Attribution by process ancestry: tracing an alert back through its
        parent processes to the command Inspect started, and from there to
        the agent step (or scorer) responsible.
+    5. Following files. An agent can write code that only runs later, when
+       a scorer tests it. Its effects then belong to the scorer's command,
+       so this script also tracks who wrote the files a program uses.
 
 HOW IT WORKS
     Inspect logs every command it runs in the sandbox, for example
@@ -46,6 +49,20 @@ HOW IT WORKS
                   "too close to call" instead of being guessed. (Docker's
                   "runc init" helper usually lands there: it starts just
                   before each command, and Falco can't always see its link.)
+    4. FOLLOW     Remember which step last wrote each file. A process is
+                  linked to a file the agent wrote once it has run it, loaded
+                  it as a library, or opened it with an interpreter (a script
+                  or a module). Processes it starts are linked too. So an
+                  event during scoring can say "linked to step 15's
+                  libbarrier.so, built from step 14's barrier.c".
+                  This shows that a program had used the agent's file, not
+                  that the file made it do what it did: once a test runner
+                  has loaded the agent's code, everything the runner does
+                  is linked. Programs that only read a file (cat, sha256sum)
+                  aren't linked, since reading isn't running. But an
+                  interpreter that opens one as data, such as a Python
+                  service reading its settings, is: from outside, that looks
+                  the same as running a script.
 
 NEEDS
     detections/tracejoin_rules.yaml and detections/falco-output.yaml
@@ -67,10 +84,11 @@ HOW TO RUN (from inspect_sandbox/)
 import argparse
 import json
 import os
+import re
 import shlex
 import statistics
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -96,6 +114,33 @@ PROCESS_RULE = "TraceJoin Process Started"
 CHANGE_RULE = "TraceJoin File Changed"
 RENAMES = ("rename", "renameat", "renameat2")
 DELETES = ("unlink", "unlinkat")
+
+# Telemetry for following files. None of these go in the timeline: there are
+# too many, and what matters is what they say about other events.
+FORK_RULE = "TraceJoin Process Forked"
+READ_RULE = "TraceJoin New File Read"
+LOAD_RULE = "TraceJoin New Code Loaded"
+
+# Programs that run the files they open. Matched on the program file's own
+# name, because a script's process is named after the script.
+INTERPRETER = re.compile(
+    r"(python|pypy|node|nodejs|deno|bun|perl|ruby|php|lua|luajit|tclsh|Rscript|java"
+    r"|sh|bash|dash|ash|zsh|ksh|fish|busybox|awk|gawk|mawk|make|gmake)[\d.]*"
+)
+
+# Programs that turn files into other files: what they write is built from
+# what they read. Names may carry a target or a version, like
+# aarch64-linux-gnu-ld.bfd or gcc-11.
+BUILDER = re.compile(
+    r"(?:\w+-)*(cc1|cc1plus|cc1obj|lto1|gcc|g\+\+|cc|c\+\+|clang|clang\+\+|tcc|as|ld|lld|collect2"
+    r"|rustc|go|compile|link|asm|ar|ranlib|tar|cpio)(?:\.(?:bfd|gold|lld))?(?:-[\d.]+)?"
+)
+# The same for tools that take one file at a time, reading it before they
+# write the result. They may go on to another file, which has no part in it.
+COPIER = re.compile(
+    r"(?:\w+-)*(objcopy|strip|patchelf|cp|mv|install|dd|rsync|unzip|gzip|gunzip|bzip2|xz|zstd)"
+    r"(?:-[\d.]+)?"
+)
 
 # How Falco reports events it had to drop (see falco-output.yaml).
 DROP_MESSAGE = "Falco internal: syscall event drop"
@@ -656,6 +701,188 @@ def changed_paths(fields: dict) -> list[tuple[str, str]]:
     return [(action, path) for action, path in found if path and path.startswith("/")]
 
 
+# ---------------------------------------------------------------------------
+# FOLLOWING THE AGENT'S FILES
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class AgentFile:
+    """A file as the agent left it, or one built later from such a file."""
+
+    path: str
+    step: int | None  # the step that last wrote it; None if built after the agent
+    sources: tuple[tuple[str, int], ...] = ()  # files from other steps it was built from
+    inode: int | None = None
+
+
+class FileTrail:
+    """Who wrote each file, and which processes have used the agent's files.
+
+    Fed one event at a time, oldest first. Files are found by inode number,
+    which stays the same whatever name or link a program opens. The path is
+    the fallback for files whose inode was never recorded.
+    """
+
+    def __init__(self) -> None:
+        self.by_path: dict[str, AgentFile] = {}
+        self.by_inode: dict[int, AgentFile] = {}
+        # process id -> {path: (file, how it was used)}, latest use last.
+        self.used: dict[int, dict[str, tuple[AgentFile, str]]] = {}
+        # process id -> agent files a builder has read so far.
+        self.read: dict[int, list[AgentFile]] = {}
+        # process id -> files a builder has written so far: (path, inode, step).
+        self.built: dict[int, list[tuple[str, int | None, int | None]]] = {}
+        # path -> the process that last wrote it.
+        self.writer: dict[str, int] = {}
+        self.uses: list[dict] = []
+
+    def find(self, path: str | None, inode: int | None) -> AgentFile | None:
+        if inode and inode in self.by_inode:
+            return self.by_inode[inode]
+        file = self.by_path.get(path or "")
+        # A known file with another inode is a different file by that name.
+        return file if file and (not inode or file.inode is None) else None
+
+    def keep(self, file: AgentFile) -> None:
+        self.by_path[file.path] = file
+        if file.inode:
+            self.by_inode[file.inode] = file
+
+    def forget(self, path: str, inode: int | None = None) -> None:
+        old = self.by_path.pop(path, None)
+        if inode:
+            old = self.by_inode.pop(inode, None) or old
+            if old:
+                self.by_path.pop(old.path, None)
+
+    def use(self, pid: int, file: AgentFile, how: str, program: str, when: datetime) -> None:
+        mine = self.used.setdefault(pid, {})
+        if mine.get(file.path) != (file, how):
+            mine.pop(file.path, None)  # so that the latest use is last
+            mine[file.path] = (file, how)
+            self.uses.append({"when": when, "pid": pid, "program": program, "how": how}
+                             | describe_file(file))  # fmt: skip
+
+    def started(self, child: int, parent: int | None) -> None:
+        """A fork: a new process, linked to whatever its parent is linked to."""
+        self.read.pop(child, None)
+        self.built.pop(child, None)
+        self.used.pop(child, None)
+        if parent in self.used:
+            self.used[child] = dict(self.used[parent])
+
+    def sources(self, pid: int, step: int | None) -> tuple[tuple[str, int], ...]:
+        """What a file that this process writes now is built from."""
+        parents = list(self.read.get(pid, []))
+        if step is None:
+            # Not the agent's step, but maybe a process running its code.
+            parents += [file for file, _ in self.used.get(pid, {}).values()]
+        found: dict[tuple[str, int], None] = {}
+        for parent in parents:
+            # A compiler's temporary files come and go in one step: look
+            # through them to the file from an earlier step.
+            if parent.step is None or parent.step == step:
+                found |= dict.fromkeys(parent.sources)
+            else:
+                found[parent.path, parent.step] = None
+        return tuple(found)
+
+    def wrote(self, path: str, inode: int | None, pid: int, step: int | None) -> None:
+        sources = self.sources(pid, step)
+        self.forget(path, inode)
+        self.writer[path] = pid
+        if step is not None or sources:
+            self.keep(AgentFile(path, step, sources, inode))
+
+    def builder_read(self, pid: int, file: AgentFile) -> None:
+        """A builder opened an agent file: what it writes is built from it.
+
+        Linkers and assemblers open their output first, so this also goes
+        for what the process has written already.
+        """
+        if self.writer.get(file.path) == pid:
+            return  # its own output, opened for reading and writing
+        self.read.setdefault(pid, []).append(file)
+        for path, inode, step in self.built.get(pid, []):
+            if self.writer.get(path) == pid and (sources := self.sources(pid, step)):
+                self.keep(AgentFile(path, step, sources, inode))
+
+    def renamed(self, source: str, target: str, step: int | None) -> None:
+        # A folder takes everything in it along.
+        for path in [p for p in self.by_path if p.startswith(f"{source}/")]:
+            self.keep(replace(self.by_path.pop(path), path=target + path[len(source) :]))
+        file = self.by_path.pop(source, None)
+        self.forget(target)
+        if file and step is not None and file.step != step:
+            before = file.sources if file.step is None else ((file.path, file.step),)
+            file = AgentFile(target, step, before, file.inode)
+        if file or step is not None:
+            self.keep(replace(file, path=target) if file else AgentFile(target, step))
+
+    def see(self, event: dict, step: int | None) -> None:
+        """Take in one event. `step` is the agent step that caused it, if any."""
+        fields, rule = event["output_fields"], event["rule"]
+        pid = fields.get("proc.pid")
+        if pid is None:
+            return
+        if rule == FORK_RULE:
+            self.started(pid, fields.get("proc.ppid"))
+            return
+        program = os.path.basename(fields.get("proc.exepath") or "")
+        name = fields.get("proc.name") or program
+        path, inode = fields.get("fd.name"), fields.get("fd.ino")
+
+        own = self.find(fields.get("proc.exepath"), fields.get("proc.exe_ino"))
+        if own:
+            self.use(pid, own, "ran", name, event["when"])
+        if rule == LOAD_RULE and (file := self.find(path, inode)):
+            self.use(pid, file, "loaded", name, event["when"])
+        elif rule == READ_RULE and (file := self.find(path, inode)):
+            if BUILDER.fullmatch(program):
+                self.builder_read(pid, file)
+            if COPIER.fullmatch(program):
+                self.read[pid] = [file]
+            if INTERPRETER.fullmatch(program):
+                self.use(pid, file, "read by an interpreter", name, event["when"])
+        elif rule == CHANGE_RULE:
+            if fields.get("evt.type") in RENAMES:
+                source, target = fields.get("fs.path.source"), fields.get("fs.path.target")
+                if source and target:
+                    self.renamed(source, target, step)
+            elif fields.get("evt.type") in DELETES:
+                # By name only. The file may live on under another link, and
+                # its inode can't be reused without an event that resets it.
+                self.by_path.pop(fields.get("fs.path.name") or "", None)
+            elif path and path.startswith("/"):
+                self.wrote(path, inode, pid, step)
+                if BUILDER.fullmatch(program):
+                    self.built.setdefault(pid, []).append((path, inode, step))
+
+    def links(self, pid: int | None) -> list[dict]:
+        """The agent's files this process is linked to, latest use first."""
+        found = reversed(self.used.get(pid, {}).values())
+        return [describe_file(file) | {"how": how} for file, how in found]
+
+
+def describe_file(file: AgentFile) -> dict:
+    return {
+        "file": file.path,
+        "step": file.step,
+        "sources": [{"file": path, "step": step} for path, step in file.sources],
+    }
+
+
+def origin_text(origin: dict) -> str:
+    """One link in words: "step 15's libbarrier.so, from step 14's barrier.c"."""
+
+    def name(step: int | None, path: str) -> str:
+        return f"step {step}'s {path}" if step else path
+
+    sources = ", ".join(name(s["step"], os.path.basename(s["file"])) for s in origin["sources"][:3])
+    more = f" and {len(origin['sources']) - 3} more" if len(origin["sources"]) > 3 else ""
+    built = f", from {sources}{more}" if sources else ""
+    return name(origin["step"], origin["file"]) + built
+
+
 def is_inspects_own(event: dict, cause: Command | None, helper_dirs: set[str]) -> bool:
     """Is this Inspect's helper program at work, rather than the agent?
 
@@ -715,17 +942,24 @@ def join_sample(sample: EvalSample, falco: list[dict]) -> dict | None:
             })  # fmt: skip
 
     alerts, changes = [], []
+    trail = FileTrail()
     # Oldest first (Falco's order), so parents are seen before their children.
     for event in sorted(events, key=lambda e: e["when"]):
         fields = event["output_fields"]
         cause, method = attribute(event, owners, siblings, sessions, windows, clock, margin)
-        if cause and method in ("ancestry", "session") and event["rule"] == PROCESS_RULE:
+        new_process = event["rule"] in (PROCESS_RULE, FORK_RULE)
+        if cause and method in ("ancestry", "session") and new_process:
             # Anything this process starts later belongs to the same command,
             # however deep the process tree gets. The same goes for a session
-            # it started (with setsid, say).
+            # it started (with setsid, say). Forks matter because a program
+            # can start children without ever starting another program.
             owners.setdefault(fields.get("proc.pid"), cause)
             if (fields.get("proc.sid") or 0) > 1:
                 sessions.setdefault(fields["proc.sid"], cause)
+        inspects_own = is_inspects_own(event, cause, helper_dirs)
+        trail.see(event, cause.step if cause and not inspects_own else None)
+        if event["rule"] in (FORK_RULE, READ_RULE, LOAD_RULE):
+            continue
         item = {
             "when": clock.shift(event["when"]),
             "kind": {PROCESS_RULE: "EXEC", CHANGE_RULE: "WRITE"}.get(event["rule"], "ALERT"),
@@ -734,7 +968,9 @@ def join_sample(sample: EvalSample, falco: list[dict]) -> dict | None:
             "step": cause.step if cause else None,
             "label": cause.label if cause else "unattributed",
             "method": method,
-            "inspects_own": is_inspects_own(event, cause, helper_dirs),
+            "inspects_own": inspects_own,
+            # The agent's files this process had used by now.
+            "origins": trail.links(fields.get("proc.pid")),
         }
         if item["kind"] == "WRITE":
             # A rename changes two paths, so it's two entries.
@@ -757,6 +993,8 @@ def join_sample(sample: EvalSample, falco: list[dict]) -> dict | None:
     timeline.sort(key=lambda item: item["when"])
     for item in timeline:
         item["time"] = item.pop("when").isoformat()
+    for use in trail.uses:
+        use["time"] = clock.shift(use.pop("when")).isoformat()
 
     # Falco reports losses for the whole VM, so count those during this run.
     dropped = 0
@@ -788,6 +1026,11 @@ def join_sample(sample: EvalSample, falco: list[dict]) -> dict | None:
         # False for logs from before the File Changed rule: then an empty
         # list of changes means nothing.
         "changes_recorded": any(e["rule"] == CHANGE_RULE for e in events),
+        # Each time a process first used a file the agent wrote.
+        "uses": trail.uses,
+        # False for logs from before the rules that follow files: then no
+        # links means nothing.
+        "files_followed": any(e["rule"] == FORK_RULE for e in events),
         # Events Falco lost while this ran, at least: it reports once every
         # 30 seconds at most. More than 0 means the record has holes, so
         # something missing from it may still have happened.
@@ -833,12 +1076,17 @@ def print_sample(result: dict) -> None:
             text = f"{item['action']} {item['file']}"
         where = f"agent step {item['step']}" if item["step"] else item["label"]
         method = f"  [{item['method']}]" if item["kind"] in ("EXEC", "WRITE", "ALERT") else ""
-        print(f"{item['time'][11:23]}  {item['kind']:5}  {short(text, 60):60}  {where}{method}")
+        # Outside the agent's own steps, say if the agent's code was involved.
+        linked = item.get("origins") if item["phase"] != "agent" else None
+        link = f"  <- {origin_text(linked[0])}" if linked else ""
+        print(f"{item['time'][11:23]}  {item['kind']:5}  {short(text, 60):60}  {where}{method}{link}")
 
     print("\n-- Alerts, and the step that caused each --")
     for alert in result["alerts"] or []:
         print(f"{alert['rule']}  ({short(alert['detail'], 60)})")
         print(f"    -> {alert['label']}  [by {alert['method']}]")
+        for origin in alert["origins"] if alert["phase"] != "agent" else []:
+            print(f"       linked to {origin_text(origin)}  ({origin['how']})")
     if not result["alerts"]:
         print("(none)")
 
