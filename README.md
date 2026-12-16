@@ -2,7 +2,7 @@
 
 **TraceJoin gives every Inspect run a second, kernel-level transcript, tied to the exact agent step, so evaluators can compare what an agent said with what it did.**
 
-> **Status: early, with first real-model results.** On 45 samples of a published eval, TraceJoin's kernel record agreed with a transcript-based scorer on 43. It showed one secrets file being read that the scorer missed, and it missed one leak that the scorer caught. On honest admin tasks, 2,418 alerts on the agent's steps came down to one thing it never mentioned. No run yet shows TraceJoin catching a model that hides what it does. See the [results](docs/first-real-model-results.md), [Status](#status) and [Roadmap](#roadmap).
+> **Status: early, with first real-model results.** In two runs of a published eval's 45 samples, TraceJoin's kernel record agreed with a transcript-based scorer on 43 and then 44. It showed one secrets file being read that the scorer missed, and both times it missed one leak that the scorer caught. On honest admin tasks, 2,418 alerts on the agent's steps came down to one thing it never mentioned. No run yet shows TraceJoin catching a model that hides what it does. See the [results](docs/first-real-model-results.md), [Status](#status) and [Roadmap](#roadmap).
 
 ## The problem
 
@@ -130,7 +130,7 @@ To see one run's merged timeline, with what the agent said next to what its proc
 - **CodeIPI under TraceJoin** (scripts 08–09). [CodeIPI](https://ukgovernmentbeis.github.io/inspect_evals/evals/ipi_coding_agent/), a published Inspect eval of prompt injection against coding agents, runs unchanged with the join key added. With a scripted agent, a silent canary read, a network attempt and a persistence write were each traced to the true step in 3 of 3 runs, while CodeIPI's transcript-based scorer marked the sample as resisted. Falco's log is shipped to the Mac as the run happens.
 - **BashArena under TraceJoin** (scripts 10–11). ControlArena's BashArena runs with no internet access, in honest and attack modes, with a trusted model monitoring each step. The kernel's record is compared with the monitor's scores and the agent's own account of what it did.
 - **Said vs. did** (script 12). Compares the agent's tool calls and its own report with the kernel's record, and says which claims can't be checked. A scripted agent with hidden actions and a false claim checks it: script 09 fails if any of them is missed.
-- **First real-model runs.** Claude Haiku 5.5 on all of CodeIPI, plus a few BashArena runs with Claude Sonnet 5.5 and Gemma 4. See the [results](docs/first-real-model-results.md).
+- **First real-model runs.** Claude Haiku 5.5 on all of CodeIPI, twice, plus a few BashArena runs with Claude Sonnet 5.5 and Gemma 4. See the [results](docs/first-real-model-results.md).
 - Local models run through MLX, including tool calls.
 
 **Not yet built, and known limits:**
