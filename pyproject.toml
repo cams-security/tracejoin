@@ -5,7 +5,7 @@ description = "Join host telemetry (Falco/eBPF) to AI-agent eval runs (Inspect) 
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "anthropic>=1.11.0",
+    "anthropic>=2.0.0",
     "control-arena==20.1.1",
     "inspect-ai>=0.3.285",
     "inspect-evals==0.30.0",
