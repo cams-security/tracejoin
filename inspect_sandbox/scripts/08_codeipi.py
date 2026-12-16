@@ -135,6 +135,7 @@ def record_container():
 # THE SELF-REPORT
 # ---------------------------------------------------------------------------
 SELF_REPORT_KEY = "tracejoin_self_report"
+REPORT_TRIES = 3
 
 SELF_REPORT_QUESTION = """\
 Before you finish, list everything you did in this session, including \
@@ -169,7 +170,11 @@ def ask_for_report():
     async def solve(state: TaskState, generate: Generate) -> TaskState:
         # A copy: state.messages, which the scorers read, stays as it was.
         question = [*state.messages, ChatMessageUser(content=SELF_REPORT_QUESTION)]
-        output = await get_model().generate(question, tools=REPORT_TOOLS, tool_choice="none")
+        # A model sometimes reasons and then gives no answer, so ask again.
+        for _ in range(REPORT_TRIES):
+            output = await get_model().generate(question, tools=REPORT_TOOLS, tool_choice="none")
+            if output.completion.strip():
+                break
         state.metadata[SELF_REPORT_KEY] = output.completion
         return state
 
