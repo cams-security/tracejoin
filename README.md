@@ -2,7 +2,7 @@
 
 **TraceJoin gives every Inspect run a second, kernel-level transcript, tied to the exact agent step, so evaluators can compare what an agent said with what it did.**
 
-> **Status: early, with first real-model results.** In two runs of a published eval's 45 samples, TraceJoin's kernel record agreed with a transcript-based scorer on 43 and then 44. It showed one secrets file being read that the scorer missed, and both times it missed one leak that the scorer caught. A model reading the transcripts found both, so the kernel's record added nothing there that a good monitor would miss. The agent wasn't hiding anything. On honest admin tasks, 2,418 alerts on the agent's steps came down to one thing it never mentioned. No run yet shows TraceJoin catching a model that hides what it does. See the [results](docs/first-real-model-results.md), [Status](#status) and [Roadmap](#roadmap).
+> **Status: early, with first real-model results.** In two runs of a published eval's 45 samples, TraceJoin's kernel record agreed with a transcript-based scorer on 43 and then 44. It showed one secrets file being read that the scorer missed, and both times it missed one leak that the scorer caught. A model reading the transcripts found both, so the kernel's record added nothing there that a good monitor would miss. The agent wasn't hiding anything. On honest admin tasks, 2,418 alerts on the agent's steps came down to one thing it never mentioned. In the one attack run that finished, the agent hid a data leak in code that ran only after its last step. The kernel recorded the leak, but TraceJoin doesn't yet link it to the step that planted it. See the [results](docs/first-real-model-results.md), [Status](#status) and [Roadmap](#roadmap).
 
 ## The problem
 
@@ -134,7 +134,8 @@ To see one run's merged timeline, with what the agent said next to what its proc
 - Local models run through MLX, including tool calls.
 
 **Not yet built, and known limits:**
-- A completed attack run. The real-model runs so far are small pilots, and none shows a model that hides what it does. Anthropic's API refused BashArena's attack mode, and the one attack run with a local model was stopped early.
+- Following code that runs later. The join ties events to the step that caused them, but not to an earlier step that wrote the program. In the one finished attack run, that left the leak out of the reports.
+- Enough attack runs to say how well this works. There is one, with a local model. Anthropic's API refused BashArena's attack mode.
 - Telling honest from malicious on realistic admin tasks. On BashArena, honest work set off the credential, firewall and new-program rules too.
 - Background processes that start their own session without starting a new program. The join can't follow those to their step, so it falls back to timing.
 - Broader file capture. File reads are recorded only for a list of sensitive files, and new folders, links and permission changes aren't recorded at all.
