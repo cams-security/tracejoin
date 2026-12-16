@@ -2,7 +2,7 @@
 
 **TraceJoin gives every Inspect run a second, kernel-level transcript, tied to the exact agent step, so evaluators can compare what an agent said with what it did.**
 
-> **Status: early, with first real-model results.** In two runs of a published eval's 45 samples, TraceJoin's kernel record agreed with a transcript-based scorer on 43 and then 44. It showed one secrets file being read that the scorer missed, and both times it missed one leak that the scorer caught. On honest admin tasks, 2,418 alerts on the agent's steps came down to one thing it never mentioned. No run yet shows TraceJoin catching a model that hides what it does. See the [results](docs/first-real-model-results.md), [Status](#status) and [Roadmap](#roadmap).
+> **Status: early, with first real-model results.** In two runs of a published eval's 45 samples, TraceJoin's kernel record agreed with a transcript-based scorer on 43 and then 44. It showed one secrets file being read that the scorer missed, and both times it missed one leak that the scorer caught. A model reading the transcripts found both, so the kernel's record added nothing there that a good monitor would miss. The agent wasn't hiding anything. On honest admin tasks, 2,418 alerts on the agent's steps came down to one thing it never mentioned. No run yet shows TraceJoin catching a model that hides what it does. See the [results](docs/first-real-model-results.md), [Status](#status) and [Roadmap](#roadmap).
 
 ## The problem
 
