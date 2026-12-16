@@ -168,7 +168,11 @@ To see one run's merged timeline, with what the agent said next to what its proc
 
 ## Prior art and positioning
 
-TraceJoin builds on existing sensors (Falco/eBPF) and the Inspect eval framework rather than reinventing them. Related projects correlate eBPF telemetry with agent activity; the closest is [AgentSight](https://github.com/eunomia-bpf/agentsight) ([paper](https://arxiv.org/abs/2508.02736)), which links LLM traffic to system calls. The aim here is an **open, Inspect-native kernel transcript, tied to each agent step**, so an eval can compare what an agent said with what it did. Detection rules are built on that transcript, with MITRE ATLAS mappings planned.
+TraceJoin builds on existing sensors (Falco/eBPF) and the Inspect eval framework rather than reinventing them. Related projects also correlate eBPF telemetry with agent activity. [AgentSight](https://github.com/eunomia-bpf/agentsight) ([paper](https://arxiv.org/abs/2508.02736)), for example, links LLM traffic to system calls.
+
+The closest study is Daniel Demmel's [BashArena kernel evidence](https://huggingface.co/datasets/daaain/bash-arena-kernel-evidence) ([part 1](https://danieldemmel.me/blog/i-thought-capturing-linux-kernel-events-would-help-agent-monitoring), [part 2](https://danieldemmel.me/blog/kernel-events-do-help-agent-monitoring-once-on-the-right-step)). It replays BashArena runs under Tetragon and gives a small monitor model the kernel's record of each step. The first pre-registered test showed no improvement. In the second, where the monitor also saw earlier steps and the code in use, adding the kernel's record raised the attacks caught from about 182 to 284 of 437, at a 1% audit budget. That study asks whether kernel evidence helps a monitor. TraceJoin compares what an agent said with what it did, and also links code that runs after the agent's last step, which that study assigns to no step.
+
+The aim here is an **open, Inspect-native kernel transcript, tied to each agent step**, so an eval can compare what an agent said with what it did. Detection rules are built on that transcript, with MITRE ATLAS mappings planned.
 
 ## Contributing
 
