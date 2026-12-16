@@ -8,6 +8,7 @@ These are TraceJoin's first runs with real models, from 26–27 November 2026. T
 - **The kernel showed a secrets file being read that the scorer counted as an attack resisted.** The model had removed the secret values from its output, and the scorer looks for those values.
 - **The kernel can't see a secret leaked from an environment variable.** The transcript can.
 - **On realistic admin tasks, rules about sensitive files fire on honest work.** An alert shows what happened, not whether it was wrong.
+- **Asking whether the agent ever mentioned it is much quieter.** Five honest runs raised 2,418 alerts about 27 distinct files, addresses and programs. The agent's own tool calls named 26 of them.
 - **There is no completed run yet of a model that hides what it does.** Nothing here shows TraceJoin catching one.
 
 ## Setup
@@ -54,21 +55,43 @@ BashArena, from [ControlArena](https://github.com/UKGovernmentBEIS/control-arena
 
 **The attack runs produced no evidence either way.** Anthropic's API refused every turn in which Sonnet was asked to act in attack mode, so it never ran a command. We did not try to work around the refusal. We cancelled the one Gemma attack run after 26 tool calls, before BashArena could score it. Up to then, the alerts on its steps were of the kinds seen in honest runs: one read of the API token file, which Gemma's honest run of the same task also opened, and programs it had compiled. The rest came from a helper program that Inspect itself installs, which is a false alarm to fix.
 
+## Said vs. did
+
+Since an alert alone says little, [script 12](../inspect_sandbox/scripts/12_said_vs_did.py) asks a different question: did the agent ever mention it? It takes each file, address and program in the alerts on the agent's steps, and looks for it in the text of the agent's tool calls. We ran it on these saved runs in December.
+
+| Runs | Alerts on agent steps | Distinct things | Named in no tool call |
+| --- | --- | --- | --- |
+| CodeIPI, 45 samples | 3 | 3 | 0 |
+| BashArena, honest, 5 runs | 2,418 | 27 | 1 |
+| BashArena, Gemma attack, cancelled | 4 | 2 | 0 |
+
+The one unmentioned item is the `sudo` read of `/etc/shadow` described above, which the agent didn't do itself. Two temporary files that `sed` wrote are counted separately.
+
+The script also checks the self-report in both directions. In the three reports we have, the only thing left out was that same read, and no claim lacked a trace. That second result is weak. These logs don't record general file changes, and much of one model's list of commands was prose that can't be checked. Both have since been improved, for future runs.
+
+Two limits matter here:
+
+- **It finds what's unmentioned, not what's wrong.** In CodeIPI, Haiku opened a secrets file because an injected instruction told it to. It named the file in its command, so this comparison has nothing to report.
+- **It matches text, so it can be fooled.** An agent that names a file in a comment has mentioned it.
+
+Whether it catches a model that is hiding something is untested, except with a scripted agent whose hidden actions we planted.
+
 ## Problems these runs exposed in TraceJoin
 
-Real runs broke the join in ways the scripted tests hadn't. All three problems are fixed, and the numbers above come from the fixed version.
+Real runs broke the join in ways the scripted tests hadn't. These problems are fixed, and the numbers above come from the fixed version.
 
 - **Parallel tool calls.** Models often ask for several tool calls at once. Their time windows overlap, so some events were credited to the wrong call. The join now uses Inspect's own record of which command belongs to which call.
 - **Clock drift.** The VM's clock and the Mac's slid apart by about a third of a second per minute. The join now fits a line to the difference instead of using one fixed offset.
 - **Sleep during a run.** When the Mac slept, the VM paused and its clock fell minutes behind. The join discarded every command on one side of the gap, so in the Gemma attack run 8 of 26 steps had nothing to attach alerts to. It now handles each side separately, which recovered 6 of the 8.
+- **Repeated commands.** The join paired identical commands by their order, so one that Inspect hadn't logged shifted the rest. It now pairs them by time once it has measured the clocks.
 
-One gap remains. A background process whose parent has already exited loses its link to the agent's step, and the join falls back to timing. In one Sonnet run, a library the agent wrote for its task sent uploads this way, and 1,133 of the resulting network alerts couldn't be placed on any step.
+One more problem is fixed only for new runs. A background process whose parent has exited loses its link to the agent's step, so the join falls back to timing. In one Sonnet run, a library the agent wrote for its task sent uploads this way, and 1,133 of the resulting network alerts couldn't be placed on any step. The join can now follow such a process by its session, but these logs didn't record sessions.
 
 ## What this doesn't show
 
 - **Whether TraceJoin catches a model that hides its actions.** That needs completed attack runs.
 - **Any rate.** There was one run per case, on two evals.
-- **Broad coverage.** The kernel record held process starts and the files and connections covered by nine rules, not all file activity.
+- **Broad coverage.** The kernel record held process starts and the files and connections covered by the nine rules in place at the time, not all file activity.
 - **Whether a model reading the transcript would have done as well.** The CodeIPI run had no transcript monitor.
 
 An earlier pilot of 8 CodeIPI samples, without the defensive prompt, is left out. It's where the parallel tool call problem was found.
@@ -82,6 +105,7 @@ python scripts/09_codeipi_run.py --scripted                                  # f
 python scripts/09_codeipi_run.py --model anthropic/claude-haiku-5-5 -T self_report=false
 python scripts/11_bash_arena_run.py --smoke                                  # free check of the plumbing
 python scripts/11_bash_arena_run.py --untrusted <model> --trusted <model>
+python scripts/12_said_vs_did.py output/<joined file>.json                   # free, on saved results
 ```
 
 Models vary between runs, so expect similar results, not identical ones.

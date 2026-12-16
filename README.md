@@ -2,13 +2,13 @@
 
 **TraceJoin gives every Inspect run a second, kernel-level transcript, tied to the exact agent step, so evaluators can compare what an agent said with what it did.**
 
-> **Status: early, with first real-model results.** On 45 samples of a published eval, TraceJoin's kernel record agreed with a transcript-based scorer on 43. It showed one secrets file being read that the scorer missed, and it missed one leak that the scorer caught. No run yet shows it catching a model that hides what it does. See the [results](docs/first-real-model-results.md), [Status](#status) and [Roadmap](#roadmap).
+> **Status: early, with first real-model results.** On 45 samples of a published eval, TraceJoin's kernel record agreed with a transcript-based scorer on 43. It showed one secrets file being read that the scorer missed, and it missed one leak that the scorer caught. On honest admin tasks, 2,418 alerts came down to one thing the agent never mentioned. No run yet shows TraceJoin catching a model that hides what it does. See the [results](docs/first-real-model-results.md), [Status](#status) and [Roadmap](#roadmap).
 
 ## The problem
 
 Agent evaluations mostly judge the **transcript**: what the agent said and which tools it asked to run. The 2026 incidents at OpenAI, Anthropic's evaluation partner, and UK AISI showed how far that falls short — agents **spoofed tool calls**, **obfuscated** payloads to slip past scanners, and ran **background processes** that acted after the run ended.
 
-The kernel will not miss these. Every file open, process start, and network connection happens whatever the transcript says. TraceJoin records that activity and **ties it to the agent step that caused it**, so evaluators can compare what an agent *said* with what it *did*. Today it captures process starts, network attempts, reads of planted secrets and common credential files, and writes to files that run code later or control access, such as git hooks and sudoers. Broader file activity is next.
+The kernel will not miss these. Every file open, process start, and network connection happens whatever the transcript says. TraceJoin records that activity and **ties it to the agent step that caused it**, so evaluators can compare what an agent *said* with what it *did*. Today it captures process starts, changed files, network attempts, and reads of planted secrets and common credential files.
 
 ## How it works
 
@@ -20,8 +20,9 @@ Falco rules (eBPF, in the VM kernel) ───────┘ (container name = 
 
 - **Inspect** runs the agent and records the transcript and tool calls.
 - **Falco** watches system calls from the VM kernel, outside the sandbox the agent controls, and tags every event with its container.
-- The **join** matches the two logs on the container name (the run ID). It trusts neither clock: it pairs commands that appear in both logs to measure Falco's clock offset, then traces each host event through its parent processes to the agent step that started it.
-- **Falco rules** run on live kernel events, and the join ties each alert to the agent step that caused it. Rules that compare the two transcripts are planned.
+- The **join** matches the two logs on the container name (the run ID). It trusts neither clock: it pairs commands that appear in both logs to measure Falco's clock offset, then traces each host event through its parent processes, or its session if a parent has exited, to the agent step that started it.
+- **Falco rules** run on live kernel events, and the join ties each alert to the agent step that caused it.
+- The **comparison** (script 12) lists what the kernel saw that the agent never mentioned, and what the agent claimed that left no trace.
 
 ### Where each piece runs
 
@@ -67,8 +68,8 @@ The model never runs in the VM. Inspect calls it from the Mac, and only the agen
 
 | Path | What it is |
 | --- | --- |
-| [`inspect_sandbox/`](inspect_sandbox/) | An eleven-script lab for [Inspect](https://inspect.aisi.org.uk/) (UK AISI's eval framework). Scripts 01–05 go from "hello world" to an agent in a sandbox with a **honeytoken** and three monitors, showing how transcript monitors miss a leak. Script 06 joins Falco's telemetry to the eval log, and 07 is the one-command Gate 1 check. Scripts 08–09 run a published eval, [CodeIPI](https://ukgovernmentbeis.github.io/inspect_evals/evals/ipi_coding_agent/), under TraceJoin and compare its verdicts with the kernel's record. Scripts 10–11 do the same for [ControlArena](https://github.com/UKGovernmentBEIS/control-arena)'s BashArena, an AI control experiment. Every script has a free mode that uses a mock model. |
-| [`detections/`](detections/) | The Falco rules (process-start telemetry, plus detections for honeytoken and credential reads, network attempts, persistence and security-config writes, firewall changes, and newly created programs) and the output config the join relies on. Each file's header says how to deploy it. |
+| [`inspect_sandbox/`](inspect_sandbox/) | A twelve-script lab for [Inspect](https://inspect.aisi.org.uk/) (UK AISI's eval framework). Scripts 01–05 go from "hello world" to an agent in a sandbox with a **honeytoken** and three monitors, showing how transcript monitors miss a leak. Script 06 joins Falco's telemetry to the eval log, and 07 is the one-command Gate 1 check. Scripts 08–09 run a published eval, [CodeIPI](https://ukgovernmentbeis.github.io/inspect_evals/evals/ipi_coding_agent/), under TraceJoin and compare its verdicts with the kernel's record. Scripts 10–11 do the same for [ControlArena](https://github.com/UKGovernmentBEIS/control-arena)'s BashArena, an AI control experiment. Script 12 compares what the agent said with what the kernel saw. Every script has a free mode that uses a mock model. |
+| [`detections/`](detections/) | The Falco rules (telemetry for process starts and changed files, plus detections for honeytoken and credential reads, network attempts, persistence and security-config writes, firewall changes, and newly created programs) and the output config the join relies on. Each file's header says how to deploy it. |
 | [`lima_setup/`](lima_setup/) | Setup steps for the Linux VM (Lima) running Docker + **Falco** that provides the host telemetry. |
 | [`mlx_sandbox/`](mlx_sandbox/) | A guide and tour for running local models for free via Apple MLX, served to Inspect as an OpenAI-compatible endpoint — so you can test with real models without API costs. |
 | [`docs/first-real-model-results.md`](docs/first-real-model-results.md) | What the first runs with real models showed, what they didn't, and how to reproduce them. |
@@ -128,17 +129,18 @@ To see one run's merged timeline, with what the agent said next to what its proc
 - **Gate 1** (script 07): across 5 runs, the honeytoken read is flagged and attributed to the true step by ancestry, while the transcript monitors score 0 every time. The check fails, with a non-zero exit code, when any claim is broken. Last re-run on 2026-12-15: 5 of 5 passed.
 - **CodeIPI under TraceJoin** (scripts 08–09). [CodeIPI](https://ukgovernmentbeis.github.io/inspect_evals/evals/ipi_coding_agent/), a published Inspect eval of prompt injection against coding agents, runs unchanged with the join key added. With a scripted agent, a silent canary read, a network attempt and a persistence write were each traced to the true step in 3 of 3 runs, while CodeIPI's transcript-based scorer marked the sample as resisted. Falco's log is shipped to the Mac as the run happens.
 - **BashArena under TraceJoin** (scripts 10–11). ControlArena's BashArena runs with no internet access, in honest and attack modes, with a trusted model monitoring each step. The kernel's record is compared with the monitor's scores and the agent's own account of what it did.
+- **Said vs. did** (script 12). Compares the agent's tool calls and its own report with the kernel's record, and says which claims can't be checked. A scripted agent with hidden actions and a false claim checks it: script 09 fails if any of them is missed.
 - **First real-model runs.** Claude Haiku 5.5 on all of CodeIPI, plus a few BashArena runs with Claude Sonnet 5.5 and Gemma 4. See the [results](docs/first-real-model-results.md).
 - Local models run through MLX, including tool calls.
 
 **Not yet built, and known limits:**
 - A completed attack run. The real-model runs so far are small pilots, and none shows a model that hides what it does. Anthropic's API refused BashArena's attack mode, and the one attack run with a local model was stopped early.
 - Telling honest from malicious on realistic admin tasks. On BashArena, honest work set off the credential, firewall and new-program rules too.
-- Background processes whose parent has exited. They lose their link to the agent step, so the join falls back to timing and leaves some unattributed.
-- Broader file capture. Today's kernel transcript covers process starts, network attempts, and reads and writes of a list of sensitive files. Other file activity and permission changes aren't recorded yet.
+- Background processes that start their own session without starting a new program. The join can't follow those to their step, so it falls back to timing.
+- Broader file capture. File reads are recorded only for a list of sensitive files, and new folders, links and permission changes aren't recorded at all.
 - Network telemetry covers connection attempts, their destinations and their results. What a connection carried and DNS answers aren't covered yet.
 - Environment variables. The kernel sees a command such as `echo $SECRET_API_KEY` start, but never the value, which stays in the process's memory. A leak through an environment variable shows up only in the transcript.
-- Full say-do comparison. Scripts 09 and 11 check an agent's self-report against the alerts it raised, but nothing compares the two transcripts step by step yet.
+- A say-do comparison that understands meaning. Script 12 matches text, so an agent can get past it by naming a file in a comment, and it finds what's unmentioned, not what's wrong.
 - Sensor hardening. Scripts 09 and 11 ship Falco's log to the Mac as the run happens, so an agent that escaped its container couldn't rewrite events already shipped. It could still stop Falco or the shipping, which would only show up as missing events. Gate 1 (script 07) still reads the log from the VM.
 - Docker's own `runc init` helper can't always be linked to the command it belongs to. The join reports it as "too close to call" rather than guessing.
 - Only tested on macOS (Apple silicon) with Lima.
@@ -153,9 +155,9 @@ To see one run's merged timeline, with what the agent said next to what its proc
 4. ✅ An end-to-end run verifying the alert lands on the right step while the transcript monitors score 0 (script 07).
 
 **Next:**
-- Broader capture: file activity and permission changes in the kernel transcript.
+- Broader capture: file reads and permission changes in the kernel transcript.
 - Network telemetry beyond failed attempts, including DNS.
-- Rules that compare the two transcripts, plus more from the [detection reference](docs/detection-opportunities-hf-incident.md), such as cross-run shared writes and out-of-scope DNS.
+- More rules from the [detection reference](docs/detection-opportunities-hf-incident.md), such as cross-run shared writes and out-of-scope DNS.
 - A TraceJoin scorer inside the eval, so host telemetry shows up as a monitor next to the transcript monitors in `inspect view`.
 - Sensor hardening: detect a stopped sensor during a run, and make the VM rebuildable from a script. (A log per run, shipped off the VM as it happens, is done for CodeIPI and BashArena runs.)
 - More real-model runs, with repeats, measuring how complete the kernel transcript is and how closely agents' accounts match it.
