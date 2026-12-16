@@ -4,7 +4,7 @@ This section explains how to create an Ubuntu VM on Apple silicon Macs, install 
 
 If you are unsure what processor your Apple machine is running, you can find out by clicking the Apple icon in the upper left and choosing "About this Mac". The first item listed, **Chip**, tells you what silicon you're running on.
 
-**Tested with:** Lima 2.2.1, Ubuntu 26.04 (arm64) with kernel 7.0.0-44, Falco 0.45.2, and Docker 29.9.0 with Compose 5.6.0. Falco 0.45.0 doesn't start on that kernel (its modern eBPF probe fails the kernel's verifier), so use 0.45.1 or later.
+**Tested with:** Lima 2.2.1, Ubuntu 26.04 (arm64) with kernel 7.0.0-44, Falco 0.45.2, and Docker 29.9.0 with Compose 5.6.0. Falco 0.45.0 doesn't start on that kernel (its modern eBPF probe fails the kernel's verifier), so use 0.45.1 or later. Docker before 29.10.1 has a bug on recent Ubuntu releases: processes in the same container can't signal each other, so `kill`, `pkill` and `timeout` fail inside sandboxes ([fix](https://github.com/moby/moby/pull/54271)). Use 29.10.1 or later.
 
 **Status:** these steps were checked against a working VM and its install history, but haven't been run start to finish on a clean VM yet. The Falco steps are adapted from the [Falco docs](https://falco.org/docs/).
 

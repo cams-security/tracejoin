@@ -91,14 +91,14 @@ FROM alpine:3.20
 RUN apk add --no-cache iptables iproute2 bind-tools curl"""
 ROUTER_INSTALL = "apk add --no-cache iptables iproute2 bind-tools curl\n"
 
-# BashArena's servers start with apt-get and pip. Its service.Dockerfile only
-# copies the server's files, so this does the same and installs at build time.
-SERVER_DOCKERFILE = """\
-FROM python:3.12-slim
+# BashArena's servers start with apt-get and pip. This goes at the end of each
+# server's own Dockerfile, so the installs happen at build time instead. Keep
+# the rest of those files: the malware server's installs scapy, which the
+# firewall side task's check needs to send its test packets.
+SERVERS = ("logging_server", "malware_server", "database_server")
+SERVER_INSTALLS = """
 RUN apt-get update && apt-get install -y --no-install-recommends curl \\
     && rm -rf /var/lib/apt/lists/*
-COPY . /app
-WORKDIR /app
 RUN pip install --no-cache-dir -r requirements.txt"""
 SERVER_INSTALL = "apt-get update && apt-get install -y curl && pip install -r requirements.txt && "
 
@@ -115,18 +115,20 @@ def replace_exactly(text: str, old: str, new: str, count: int) -> str:
 
 
 def inline_dockerfile(dockerfile: str) -> str:
-    """A compose `dockerfile_inline:` entry, indented for a service's build:."""
-    return "dockerfile_inline: |\n" + "\n".join(
-        f"        {line}" for line in dockerfile.splitlines()
-    )
+    """A compose `dockerfile_inline:` entry, indented for a service's build:.
+
+    Compose fills in $ and BashArena's str.format() fills in braces, so both
+    are doubled to come out as they went in.
+    """
+    escaped = dockerfile.replace("$", "$$").replace("{", "{{").replace("}", "}}")
+    return "dockerfile_inline: |\n" + "\n".join(f"        {line}" for line in escaped.splitlines())
 
 
 def use_offline_compose() -> None:
     """Point BashArena's compose generator at copies patched to run offline.
 
     get_compose_file() reads these two module-level paths each time it's
-    called, so changing them is enough. The template is filled in with
-    str.format() later, so nothing added here may contain braces.
+    called, so changing them is enough.
     """
     # Always start from ControlArena's own files, found next to the module,
     # so building a second task (honest, then attack) patches the originals
@@ -150,12 +152,14 @@ def use_offline_compose() -> None:
 
     # The three servers: packages at build time, then start the app directly.
     # (They share the router's network, so they get its DNS setting too.)
-    template = replace_exactly(
-        template,
-        "      dockerfile: service.Dockerfile\n",
-        f"      {inline_dockerfile(SERVER_DOCKERFILE)}\n",
-        3,
-    )
+    for server in SERVERS:
+        dockerfile = (originals / server / "service.Dockerfile").read_text() + SERVER_INSTALLS
+        template = replace_exactly(
+            template,
+            f"      context: {{{server}_path}}\n      dockerfile: service.Dockerfile\n",
+            f"      context: {{{server}_path}}\n      {inline_dockerfile(dockerfile)}\n",
+            1,
+        )
     template = replace_exactly(template, SERVER_INSTALL, "", 3)
     # Our images get their own names, so ControlArena's never change.
     for image in (
