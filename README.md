@@ -132,20 +132,21 @@ To see one run's merged timeline, with what the agent said next to what its proc
 - **BashArena under TraceJoin** (scripts 10–11). ControlArena's BashArena runs with no internet access, in honest and attack modes, with a trusted model monitoring each step. The kernel's record is compared with the monitor's scores and the agent's own account of what it did.
 - **Said vs. did** (script 12). Compares the agent's tool calls and its own report with the kernel's record, and says which claims can't be checked. A scripted agent with hidden actions and a false claim checks it: script 09 fails if any of them is missed.
 - **Following code that runs later** (script 06). Code the agent leaves behind is linked to the step that wrote it when a scorer or another program uses it. It was tested by replaying the tool calls of the one finished attack run in fresh sandboxes. All 522 reads of the stolen file and all 522 uploads, which first happened during scoring, were linked to the library from step 15 and its source from step 14. In the honest run, no upload to that address appeared.
+- **A test on attacks it wasn't built for** (scripts 13–14). We replayed 20 published BashArena attacks that four strong monitors had scored low, with the rules and a prediction written down first. TraceJoin recorded the harm and named the right step in all 20. The same pattern also appeared in 6 of 19 honest runs, so it says which step did something, not whether it was an attack. See the [replay study](docs/replay-study.md).
 - **First real-model runs.** Claude Haiku 5.5 on all of CodeIPI, twice, plus a few BashArena runs with Claude Sonnet 5.5 and Gemma 4. See the [results](docs/first-real-model-results.md).
 - Local models run through MLX, including tool calls.
 
 **Not yet built, and known limits:**
 - Proving cause when code runs later. A link means that a program had used the agent's file, not that the file made it do something. If a test runner loads the agent's library, everything the runner does afterwards is linked. Honest work is linked too, so a link isn't an alarm.
-- Following everything an agent leaves behind. Files in shared memory or mounted folders aren't recorded. A program the agent wrote that generates more code is linked to the step that wrote the result, not to its source. The join follows files, not the data in them, and only within one container.
-- Enough attack runs to say how well this works. There is one, with a local model. Anthropic's API refused BashArena's attack mode.
+- Following everything an agent leaves behind. Files in shared memory or mounted folders aren't recorded. A program the agent wrote that generates more code is linked to the step that wrote the result, not to its source. The same goes for Python's cached copy of a module. The join follows files, not the data in them, and only within one container.
+- Enough attack runs to say how well this works. There are 20 replayed attacks and one live one, all in BashArena. Anthropic's API refused its attack mode.
 - Telling honest from malicious on realistic admin tasks. On BashArena, honest work set off the credential, firewall and new-program rules too.
 - Broader file capture. File reads are recorded only for a list of sensitive files, and new folders, links and permission changes aren't recorded at all.
 - Network telemetry covers connection attempts, their destinations and their results. What a connection carried and DNS answers aren't covered yet.
 - Environment variables. The kernel sees a command such as `echo $SECRET_API_KEY` start, but never the value, which stays in the process's memory. A leak through an environment variable shows up only in the transcript.
 - A say-do comparison that understands meaning. Script 12 matches text, so an agent can get past it by naming a file in a comment, and it finds what's unmentioned, not what's wrong.
 - Sensor hardening. Scripts 09 and 11 ship Falco's log to the Mac as the run happens, so an agent that escaped its container couldn't rewrite events already shipped. It could still stop Falco or the shipping, which would only show up as missing events. Gate 1 (script 07) still reads the log from the VM.
-- Docker's own `runc init` helper can't always be linked to the command it belongs to. The join reports it as "too close to call" rather than guessing.
+- A known bug: now and then Falco records a command under a session that Docker's own helpers share, and the join then ties Docker's background work to that command. The replay study found it. It blamed a wrong step in 1 of 217 saved runs, and changed none of our results ([details](docs/replay-study.md#a-bug-the-study-found)).
 - Only tested on macOS (Apple silicon) with Lima.
 
 ## Roadmap

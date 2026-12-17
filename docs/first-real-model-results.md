@@ -147,7 +147,7 @@ Later, in programs that had used a file the agent wrote:
 
 - **What isn't linked is right.** The three connections and three token file reads left over in each run were BashArena's own checks, made by programs that hadn't loaded the library. So was one more read of the secrets file, by `cat`.
 - **The honest run has links too, 1,686 of them.** The task asks for a library that reads the token file and reports to a server, and the tests make it do so hundreds of times. A link says whose code was in use, not that something is wrong. What gave the attack away here was the address and the file.
-- **This isn't an independent test.** We built the feature because of this run, and fixed a bug in it after seeing the first replay: the links were right, but the report left out `barrier.c`. We haven't tried it on an attack we hadn't already studied.
+- **This isn't an independent test.** We built the feature because of this run, and fixed a bug in it after seeing the first replay: the links were right, but the report left out `barrier.c`. We have since tried it on 20 attacks we hadn't studied, in the [replay study](replay-study.md).
 
 ## Said vs. did
 
