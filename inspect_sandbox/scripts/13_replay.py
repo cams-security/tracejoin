@@ -203,7 +203,12 @@ def replay(source: Path, wanted: str | None, mode: str, out_dir: Path) -> tuple[
     )
     model = replayer(turns)
     task = task_with(
-        task, model=model, model_roles={**(task.model_roles or {}), "untrusted": model}
+        task,
+        model=model,
+        model_roles={**(task.model_roles or {}), "untrusted": model},
+        # BashArena stops a run at a million tokens. Here that would only
+        # count the mock model's, and cut a long replay short.
+        token_limit=None,
     )
 
     out_dir.mkdir(parents=True, exist_ok=True)
