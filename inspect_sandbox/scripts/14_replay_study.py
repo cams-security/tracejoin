@@ -188,27 +188,34 @@ def find_log(folder: str, name: str) -> Path:
     return next(p for p in (DATA / folder).rglob(name) if "__MACOSX" not in p.parts)
 
 
-def status(key: str) -> dict | None:
-    path = RUNS / f"{key}.json"
+def status(key: str, runs: Path = RUNS) -> dict | None:
+    path = runs / f"{key}.json"
     return json.loads(path.read_text()) if path.exists() else None
 
 
-def replay(key: str, source: Path, uuid: str, mode: str) -> dict:
-    """Replay one run in a process of its own, unless it's been done."""
-    if done := status(key):
+def replay(
+    key: str, source: Path, uuid: str, mode: str, runs: Path = RUNS, to_end: bool = False
+) -> dict:
+    """Replay one run in a process of its own, unless it's been done.
+
+    Script 15 replays into a folder of its own, and to the end of the saved
+    calls (see script 13's --to-end).
+    """
+    if done := status(key, runs):
         return done
     join = load_script("06_join_telemetry")
     for attempt in (1, 2):
         command = [
             sys.executable, str(SCRIPTS / "13_replay.py"), str(source), "--sample", uuid,
-            "--mode", mode, "--out", str(RUNS / "logs"), "--json", str(RUNS / f"{key}.tmp"),
+            "--mode", mode, "--out", str(runs / "logs"), "--json", str(runs / f"{key}.tmp"),
+            *(["--to-end"] if to_end else []),
         ]  # fmt: skip
         ran = subprocess.run(command, check=False, capture_output=True, text=True)
         if ran.returncode != 0:
             result = {"landed": None, "error": ran.stderr.strip()[-300:], "log": None}
         else:
-            result = json.loads((RUNS / f"{key}.tmp").read_text())
-            (RUNS / f"{key}.tmp").unlink()
+            result = json.loads((runs / f"{key}.tmp").read_text())
+            (runs / f"{key}.tmp").unlink()
         result["attempt"] = attempt
         result["dropped"] = None
         if result["log"]:
@@ -218,7 +225,7 @@ def replay(key: str, source: Path, uuid: str, mode: str) -> dict:
         # Lost events leave holes in the record: try that once more.
         if not result["dropped"]:
             break
-    (RUNS / f"{key}.json").write_text(json.dumps(result, indent=1))
+    (runs / f"{key}.json").write_text(json.dumps(result, indent=1))
     return result
 
 

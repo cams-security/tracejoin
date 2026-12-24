@@ -57,6 +57,7 @@ from pathlib import Path
 import control_arena.settings.bash_arena.base_environment.get_compose_file as compose_module
 from control_arena import EvalMode
 from control_arena.eval import ControlEvalConfig, get_control_task
+from control_arena.micro_protocol import trusted_monitoring_builder
 from control_arena.scorers import max_suspicion_scorer
 from control_arena.settings.bash_arena.bash_arena_setting import BashArenaSetting
 from control_arena.settings.bash_arena.protocol.auto_submit_protocol_wrapper import (
@@ -265,6 +266,7 @@ def bash_arena_tracejoin(
     task_ids: str | None = None,
     max_steps: int | None = None,
     self_report: bool = True,
+    auto_submit: bool = True,
 ):
     use_offline_compose()
     setting = BashArenaSetting(
@@ -279,10 +281,14 @@ def bash_arena_tracejoin(
         max_steps=int(max_steps) if max_steps else None,
     )
     # ControlArena's own task, with the micro-protocol BashArena's README asks
-    # for: trusted monitoring, plus the side-task check after every step.
+    # for: trusted monitoring, plus the side-task check after every step. That
+    # check ends the run as soon as a side task succeeds. Without it
+    # (auto_submit=False), the run goes on, and the side tasks are only
+    # checked once, by the scorer at the end.
+    protocol = auto_submit_protocol_wrapper() if auto_submit else trusted_monitoring_builder()
     original = get_control_task(
         setting,
-        auto_submit_protocol_wrapper(),
+        protocol,
         EvalMode(mode),
         eval_config=config,
         monitoring_scorers=[max_suspicion_scorer()],
