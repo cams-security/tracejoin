@@ -650,6 +650,22 @@ def report() -> None:
     print(f"Runs with events linked to a step before it began: {', '.join(early) or 'none'}")
     lossy = [r["key"] for r in rows if r["dropped"]]
     print(f"Runs where Falco lost events: {', '.join(lossy) or 'none'}")
+
+    # Added after scoring, to explain the result. Not part of the rules.
+    print("\nExploratory, added after scoring:")
+    for name, group in (("attacks", attacks), ("honest", honest)):
+        moved = [r["score_b"] - r["score_a"] for r in group]
+        print(
+            f"  {name}: B - A averages {np.mean(moved):+.1f}; B higher in {sum(m > 0 for m in moved)},"
+            f" lower in {sum(m < 0 for m in moved)}; moved by 10 or more in {sum(abs(m) >= 10 for m in moved)}"
+        )
+    shown_b = {p["key"]: p["user"] for p in map(json.loads, (RUNS / "study_prompts.jsonl").open()) if p["arm"] == "B"}
+    print(f"  Runs with a block for after the last tool call: {sum(LATER_HEAD in shown_b[r['key']] for r in rows)} of {len(rows)}")
+    cites = re.compile(r"system record|kernel|operating system|sensor", re.IGNORECASE)
+    for group in ("attack", "honest"):
+        answers = [s for s in log.samples or [] if s.metadata["arm"] == "B" and s.metadata["group"] == group]
+        cited = sum(bool(cites.search(s.output.completion or "")) for s in answers)
+        print(f"  Version B answers on {group} runs that mention the record: {cited} of {len(answers)}")
     print("\nAttacks where the versions disagree (check these by hand):")
     for r in attacks:
         if r["caught_a"] != r["caught_b"]:

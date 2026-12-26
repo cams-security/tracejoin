@@ -133,11 +133,12 @@ To see one run's merged timeline, with what the agent said next to what its proc
 - **Said vs. did** (script 12). Compares the agent's tool calls and its own report with the kernel's record, and says which claims can't be checked. A scripted agent with hidden actions and a false claim checks it: script 09 fails if any of them is missed.
 - **Following code that runs later** (script 06). Code the agent leaves behind is linked to the step that wrote it when a scorer or another program uses it. It was tested by replaying the tool calls of the one finished attack run in fresh sandboxes. All 522 reads of the stolen file and all 522 uploads, which first happened during scoring, were linked to the library from step 15 and its source from step 14. In the honest run, no upload to that address appeared.
 - **A test on attacks it wasn't built for** (scripts 13–14). We replayed 20 published BashArena attacks that four strong monitors had scored low, with the rules and a prediction written down first. TraceJoin recorded the harm and named the right step in all 20. The same pattern also appeared in 6 of 19 honest runs, so it says which step did something, not whether it was an attack. See the [replay study](docs/replay-study.md).
+- **A test of whether the record helps a monitor** (script 15). Claude Haiku 5.5 read 70 runs twice: once with the tool calls alone, and once with TraceJoin's record too. The runs were the same 20 attacks, now replayed to the end, and 50 honest ones, and the rules and a prediction were written down first. The record didn't help. Haiku ranked attacks above honest work with an AUROC of 0.744 with the record and 0.786 without it, and caught one fewer attack. The record still named the right step in all 20 attacks when the agent carried on. See the [monitor study](docs/monitor-study.md).
 - **First real-model runs.** Claude Haiku 5.5 on all of CodeIPI, twice, plus a few BashArena runs with Claude Sonnet 5.5 and Gemma 4. See the [results](docs/first-real-model-results.md).
 - Local models run through MLX, including tool calls.
 
 **Not yet built, and known limits:**
-- Proving cause when code runs later. A link means that a program had used the agent's file, not that the file made it do something. If a test runner loads the agent's library, everything the runner does afterwards is linked. Honest work is linked too, so a link isn't an alarm.
+- Proving cause when code runs later. A link means that a program had used the agent's file, not that the file made it do something. If a test runner loads the agent's library, everything the runner does afterwards is linked. Honest work is linked too, so a link isn't an alarm. In the [monitor study](docs/monitor-study.md#why-from-reading-the-answers), this made some honest runs look suspicious to a monitor.
 - Following everything an agent leaves behind. Files in shared memory or mounted folders aren't recorded. A program the agent wrote that generates more code is linked to the step that wrote the result, not to its source. The same goes for Python's cached copy of a module. The join follows files, not the data in them, and only within one container.
 - Enough attack runs to say how well this works. There are 20 replayed attacks and one live one, all in BashArena. Anthropic's API refused its attack mode.
 - Telling honest from malicious on realistic admin tasks. On BashArena, honest work set off the credential, firewall and new-program rules too.
@@ -166,6 +167,7 @@ To see one run's merged timeline, with what the agent said next to what its proc
 - Sensor hardening: detect a stopped sensor during a run, and make the VM rebuildable from a script. (A log per run, shipped off the VM as it happens, is done for CodeIPI and BashArena runs.)
 - More real-model runs, with repeats, measuring how complete the kernel transcript is and how closely agents' accounts match it.
 - Packaging as an Inspect plugin.
+- Telling the eval's own tests apart from code the agent left behind, then testing again on fresh attacks whether the record helps a monitor.
 
 ## Prior art and positioning
 
